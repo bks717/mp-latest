@@ -6,7 +6,6 @@ import json
 import math
 import logging
 import requests
-import pandas as pd
 sys.stdout.reconfigure(encoding='utf-8')
 sys.stderr.reconfigure(encoding='utf-8')
 logger = logging.getLogger("DisasterAPI")
@@ -15,9 +14,9 @@ load_dotenv()
 from typing import Dict, List, Any, Optional, Tuple
 import torch
 import rasterio
-from rasterio.features import shapes
+from rasterio.features import geometry_mask, shapes
+from rasterio.warp import transform_bounds, transform_geom
 import numpy as np
-import osmnx as ox
 import geopandas as gpd
 from shapely.geometry import shape, mapping, box, Point, LineString
 from shapely.ops import unary_union, nearest_points
@@ -30,7 +29,7 @@ import uvicorn
 from pystac_client import Client
 import planetary_computer as pc
 import rioxarray
-from global_land_mask import globe
+from sar_water_mask import fetch_jrc_occurrence, fetch_worldcover, filter_flood_pixels
 # Impact Assessment
 from impact_assessor import ImpactAssessor
 # Flood Forecasting
@@ -155,88 +154,7 @@ print("✅ Deep Ensemble Epistemic Uncertainty Engine Armed")
 # ─────────────────────────────────────────────
 # Shared Helper: Fetch JRC Global Surface Water Occurrence
 # ─────────────────────────────────────────────
-async def fetch_jrc_gsw_occurrence(bbox: List[float], target_shape: Tuple[int, int] = None) -> Optional[np.ndarray]:
-    """
-    Fetches JRC Global Surface Water Occurrence data from Microsoft Planetary Computer STAC
-    for the given bounding box. Returns occurrence data normalized to [0, 1] matching target_shape.
-    """
-    try:
-        catalog = Client.open(
-            "https://planetarycomputer.microsoft.com/api/stac/v1",
-            modifier=pc.sign_inplace,
-            timeout=15.0
-        )
-        search = catalog.search(
-            collections=["jrc-gsw"],
-            bbox=bbox,
-            limit=1
-        )
-        items = list(search.items())
-        if not items:
-            logger.info("No JRC GSW data found for this bbox")
-            return None
-        
-        item = items[0]
-        # Use the 'occurrence' asset (frequency of water presence 1984-2020, 0-100%)
-        occurrence_asset = item.assets.get("occurrence")
-        if not occurrence_asset:
-            logger.info("JRC GSW occurrence asset not available")
-            return None
-        occurrence_href = occurrence_asset.href
-        
-        # Open and clip to bbox
-        ds = rioxarray.open_rasterio(occurrence_href)
-        bbox_geom = box(*bbox)
-        bbox_gdf = gpd.GeoDataFrame(geometry=[bbox_geom], crs="EPSG:4326")
-        bbox_gdf_proj = bbox_gdf.to_crs(ds.rio.crs)
-        proj_bbox = tuple(bbox_gdf_proj.total_bounds)
-        clipped = ds.rio.clip_box(*proj_bbox)
-        
-        # Resample to target shape if provided
-        if target_shape is not None and (clipped.shape[1] != target_shape[0] or clipped.shape[2] != target_shape[1]):
-            clipped = clipped.rio.reproject(
-                clipped.rio.crs,
-                shape=target_shape,
-                resampling=rasterio.enums.Resampling.bilinear
-            )
-        
-        occurrence_data = clipped.values.squeeze()
-        # Normalize from 0-100% to 0-1
-        occurrence_norm = np.nan_to_num(occurrence_data) / 100.0
-        occurrence_norm = np.clip(occurrence_norm, 0.0, 1.0)
-        
-        logger.info(f"Fetched JRC GSW occurrence: shape={occurrence_norm.shape}, range=[{occurrence_norm.min():.3f}, {occurrence_norm.max():.3f}]")
-        return occurrence_norm
-        
-    except Exception as e:
-        logger.warning(f"Failed to fetch JRC GSW occurrence: {e}")
-        return None
-
-
-def fetch_jrc_gsw_occurrence_sync(bbox: List[float], target_shape: Tuple[int, int] = None) -> Optional[np.ndarray]:
-    """Synchronous wrapper for fetching JRC GSW occurrence."""
-    try:
-        import asyncio
-        return asyncio.run(fetch_jrc_gsw_occurrence(bbox, target_shape))
-    except Exception:
-        # If async fails, try running in a new event loop
-        try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            return loop.run_until_complete(fetch_jrc_gsw_occurrence(bbox, target_shape))
-        except Exception as e:
-            logger.warning(f"Failed to fetch JRC GSW occurrence (sync): {e}")
-            return None
-
-
-# ─────────────────────────────────────────────
-# Shared Helper: build the 4-channel input tensor
-# ─────────────────────────────────────────────
-# The v4 model was trained on 4 channels (see colab_model_v4.ipynb):
-#   1. VV  (normalised dB)
-#   2. VH  (normalised dB)
-#   3. ratio = VV / VH,  min-max normalised
-#   4. JRC Global Surface Water occurrence / permanent water baseline [0, 1]
+# SAR model input channels: normalized VV, VH, their ratio, and water occurrence.
 def build_model_input(vv_norm: np.ndarray, vh_norm: np.ndarray, water_prior: Optional[np.ndarray] = None) -> torch.Tensor:
     """
     Constructs the 4-channel input tensor expected by the EfficientNet-B3 U-Net:
@@ -249,15 +167,12 @@ def build_model_input(vv_norm: np.ndarray, vh_norm: np.ndarray, water_prior: Opt
     ratio = vv_norm / (vh_norm + epsilon)
     ratio = (ratio - ratio.min()) / (ratio.max() - ratio.min() + epsilon)
     
-    if water_prior is not None and water_prior.shape == vv_norm.shape:
-        water = np.nan_to_num(np.clip(water_prior, 0.0, 1.0))
-    else:
-        # Use specular water prior as fallback when JRC data unavailable
-        # This is derived from physical radar specular reflectance properties
-        specular_vv = np.clip(1.0 - (vv_norm / 0.40), 0.0, 1.0)
-        specular_vh = np.clip(1.0 - (vh_norm / 0.28), 0.0, 1.0)
-        water = np.sqrt(specular_vv * specular_vh)
-        
+    specular_vv = np.clip(1.0 - vv_norm / 0.40, 0.0, 1.0)
+    specular_vh = np.clip(1.0 - vh_norm / 0.28, 0.0, 1.0)
+    water = np.sqrt(specular_vv * specular_vh)
+    if water_prior is not None:
+        water = np.where(np.isfinite(water_prior), np.clip(water_prior, 0, 1), water)
+
     image_4ch = np.stack([vv_norm, vh_norm, ratio, water], axis=0)
     image_4ch = np.nan_to_num(image_4ch)
     return torch.tensor(image_4ch, dtype=torch.float32).unsqueeze(0).to(device)
@@ -283,7 +198,7 @@ def run_inference(image_tensor: torch.Tensor) -> np.ndarray:
         # Crop back to original shape
         raw_prediction = raw_prediction[:, :, :H, :W]
         prob_mask = torch.sigmoid(raw_prediction)
-        predicted_mask = (prob_mask > FLOOD_THRESHOLD).float().numpy().squeeze().astype("uint8")
+        predicted_mask = (prob_mask[0, 0] > FLOOD_THRESHOLD).numpy().astype("uint8")
         
     return predicted_mask
 
@@ -320,8 +235,8 @@ def build_features(gdf: gpd.GeoDataFrame) -> tuple[list, dict]:
     features = []
     total_area = 0.0
     danger_counts = {"Low": 0, "Medium": 0, "High": 0, "Critical": 0}
-    for geom in gdf.geometry:
-        area = compute_area_km2(geom)
+    areas = (gdf.to_crs("EPSG:6933").geometry.area / 1_000_000).round(4)
+    for geom, area in zip(gdf.geometry, areas):
         danger = get_danger_level(area)
         total_area += area
         danger_counts[danger] += 1
@@ -354,14 +269,11 @@ def build_features(gdf: gpd.GeoDataFrame) -> tuple[list, dict]:
 # ─────────────────────────────────────────────
 # Shared Helper: False-positive size filter
 # Removes any single polygon whose area exceeds FALSE_POSITIVE_MAX_KM2.
-# Applied BEFORE OSM filtering so we don't waste time querying OSM for blobs
-# that are clearly wrong.
+# Applied after permanent water is removed from the raster.
 # ─────────────────────────────────────────────
 def remove_large_false_positives(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     """
-    Drop polygons that are too large to be real flood patches.
-    A single contiguous flood zone >5 km² in a 10×10 km scan is a
-    near-certain false positive from the model misclassifying dry farmland.
+    Drop contiguous detections above the configured area limit.
     """
     if gdf.empty:
         return gdf
@@ -375,177 +287,44 @@ def remove_large_false_positives(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return gdf[mask].reset_index(drop=True)
 
 # ─────────────────────────────────────────────
-# Shared Helper: Ocean + OSM permanent water filter
+# Shared SAR inference and permanent-water exclusion
 # ─────────────────────────────────────────────
-def filter_polygons(raw_polygons: list, source_crs: str) -> gpd.GeoDataFrame:
-    """
-    Pipeline:
-      1. Reproject to EPSG:4326
-      2. Remove oversized false-positive blobs
-      3. Remove ocean polygons (global land mask)
-      4. Subtract permanent water (OSM) - with intelligent large-area handling
-    """
-    gdf = gpd.GeoDataFrame(geometry=raw_polygons, crs=source_crs)
-    if str(gdf.crs) != "EPSG:4326":
-        gdf = gdf.to_crs("EPSG:4326")
-    # Step 2 — size filter (catches the "big red blob")
+def analyze_sar_grid(image_db, valid, transform, crs, bbox, uploaded_prior=None):
+    if not valid.any():
+        return {**EMPTY_RESPONSE, "status": "UNAVAILABLE", "message": "No usable SAR pixels cover this area."}
+
+    occurrence = fetch_jrc_occurrence(bbox, crs, transform, valid.shape)
+    water_prior = occurrence if uploaded_prior is None else uploaded_prior
+    image = (np.clip(np.where(valid, image_db, -30), -30, 0) + 30) / 30
+    prediction = run_inference(build_model_input(image[0], image[1], water_prior))
+    land_cover = fetch_worldcover(bbox, crs, transform, valid.shape)
+    mask, screening = filter_flood_pixels(prediction, valid, land_cover, occurrence)
+    if not screening["baseline_available"]:
+        return {
+            **EMPTY_RESPONSE,
+            "status": "UNAVAILABLE",
+            "message": "The land and permanent-water baseline is unavailable for this radar footprint.",
+            "water_screening": screening,
+        }
+
+    raw_polygons = [
+        shape(geometry) for geometry, _ in shapes(mask, mask=mask.astype(bool), transform=transform)
+    ]
+    raw_polygons = [polygon if polygon.is_valid else polygon.buffer(0) for polygon in raw_polygons]
+    gdf = gpd.GeoDataFrame(geometry=raw_polygons, crs=crs).to_crs("EPSG:4326")
     gdf = remove_large_false_positives(gdf)
-    if gdf.empty:
-        print("✅ All polygons removed by size filter. Area likely clear.")
-        return gdf
-    # Step 3 — ocean filter
-    print("🌍 Filtering out open oceans...")
-    # Use representative_point instead of centroid to avoid geographic CRS warnings
-    rep_points = gdf.geometry.representative_point()
-    lat = rep_points.y.values
-    lon = rep_points.x.values
-    is_on_land = globe.is_land(lat, lon)
-    gdf = gdf[is_on_land]
-    if gdf.empty:
-        print("✅ All detected water was open ocean. Area clear.")
-        return gdf
-    # Step 4 — OSM permanent water filter (with intelligent large-area handling)
-    print("🌍 Fetching permanent water from OpenStreetMap...")
-    bounds = gdf.total_bounds
-    # GeoPandas total_bounds: [minx (west), miny (south), maxx (east), maxy (north)]
-    # In OSMnx 2.0+, features_from_bbox expects: bbox=(left, bottom, right, top) = (west, south, east, north)
-    north = min(89.9, max(-89.9, float(bounds[3])))
-    south = min(89.9, max(-89.9, float(bounds[1])))
-    east = min(179.9, max(-179.9, float(bounds[2])))
-    west = min(179.9, max(-179.9, float(bounds[0])))
-
-    bbox_area_deg2 = abs(north - south) * abs(east - west)
-    lat_range = abs(north - south)
-    lng_range = abs(east - west)
-    print(f"   OSM bbox: N={north:.4f} S={south:.4f} E={east:.4f} W={west:.4f} → {lat_range:.4f}° × {lng_range:.4f}° = {bbox_area_deg2:.4f} deg²")
-
-    # For large areas, use a tiled approach to query OSM in chunks
-    if bbox_area_deg2 > 0.1 or lat_range > 0.5 or lng_range > 0.5:
-        print(f"   Large area detected ({bbox_area_deg2:.2f} deg²). Using tiled OSM query strategy...")
-        gdf = _filter_permanent_water_tiled(gdf, west, south, east, north)
+    features, summary = build_features(gdf)
+    if features:
+        message = f"{len(features)} potential inundation zone(s) after permanent-water filtering."
     else:
-        # Clamp bbox to max 0.15° in each direction from center (about 15km) to prevent huge OSM queries
-        center_lat = (north + south) / 2.0
-        center_lng = (east + west) / 2.0
-        max_half_deg = 0.15  # ~15km half-width
-        north = min(north, center_lat + max_half_deg)
-        south = max(south, center_lat - max_half_deg)
-        east = min(east, center_lng + max_half_deg)
-        west = max(west, center_lng - max_half_deg)
+        message = "No potential inundation detected on mapped land."
+    if screening["unclassified_pixels_excluded"]:
+        message += " Detections outside mapped land coverage were excluded."
+    return {
+        "type": "FeatureCollection", "features": features, "summary": summary,
+        "status": "AVAILABLE", "message": message, "water_screening": screening,
+    }
 
-        tags = {"natural": ["water", "coastline"], "waterway": ["river", "stream"], "water": True}
-        try:
-            ox.settings.user_agent = "FloodWatch-AI/2.0 (Disaster-Response-System)"
-            ox.settings.overpass_settings = "[out:json][timeout:5]{maxsize}"
-            ox.settings.requests_timeout = 5
-            if hasattr(ox.settings, "timeout"):
-                ox.settings.timeout = 5
-            # Set large max_query_area_size to prevent OSMnx from splitting into thousands of sub-queries
-            ox.settings.max_query_area_size = 500_000_000  # 500 km² in m²
-            # Note: OSMnx 2.0+ takes bbox=(left, bottom, right, top) = (west, south, east, north)
-            # Use strict 3s timeout with unblocked shutdown to avoid Overpass hang
-            import concurrent.futures
-            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            try:
-                future = executor.submit(ox.features_from_bbox, bbox=(west, south, east, north), tags=tags)
-                osm_water = future.result(timeout=3.0)
-                executor.shutdown(wait=False, cancel_futures=True)
-            except Exception as e_to:
-                executor.shutdown(wait=False, cancel_futures=True)
-                raise e_to
-            if not osm_water.empty:
-                print(f"🌊 Found {len(osm_water)} permanent water bodies. Filtering...")
-                osm_water["geometry"] = osm_water.geometry.buffer(0)
-                osm_geom = osm_water.union_all()
-                diff_gdf = gdf.copy()
-                diff_gdf["geometry"] = diff_gdf.geometry.difference(osm_geom)
-                diff_gdf = diff_gdf[~diff_gdf.is_empty]
-                # If difference removes all polygons because water detected overlaps the river margins,
-                # retain the detected water so the user can inspect the inundation corridor!
-                if not diff_gdf.empty:
-                    gdf = diff_gdf
-                    print(f"✅ Filtering complete. Remaining flood zones: {len(gdf)}")
-                else:
-                    print("ℹ️ Delineated water is situated within riverine drainage corridor. Retaining flood features.")
-            else:
-                print("ℹ️ No permanent water found in OSM for this region.")
-        except Exception as e:
-            print(f"⚠️ OSM filter notice: {e}. Proceeding without OSM filter.")
-    return gdf
-
-
-def _filter_permanent_water_tiled(gdf: gpd.GeoDataFrame, west: float, south: float, east: float, north: float) -> gpd.GeoDataFrame:
-    """
-    Process permanent water filtering for large areas by tiling the OSM query.
-    Splits the bounding box into smaller tiles and processes each tile separately.
-    """
-    print("   Using tiled OSM query strategy for large area...")
-    
-    # Calculate tile size (0.15° ≈ 15km) - smaller tiles for better OSM performance
-    tile_size_deg = 0.15
-    
-    # Calculate number of tiles needed
-    lat_tiles = max(1, int(np.ceil((north - south) / tile_size_deg)))
-    lng_tiles = max(1, int(np.ceil((east - west) / tile_size_deg)))
-    
-    print(f"   Querying OSM in {lat_tiles}×{lng_tiles} tile grid...")
-    
-    all_osm_water = []
-    
-    for i in range(lat_tiles):
-        for j in range(lng_tiles):
-            tile_south = south + i * tile_size_deg
-            tile_north = min(north, south + (i + 1) * tile_size_deg)
-            tile_west = west + j * tile_size_deg
-            tile_east = min(east, west + (j + 1) * tile_size_deg)
-            
-            # Add small overlap to avoid missing water bodies at tile boundaries
-            overlap = 0.005  # ~500m overlap
-            tile_south = max(south, tile_south - overlap)
-            tile_north = min(north, tile_north + overlap)
-            tile_west = max(west, tile_west - overlap)
-            tile_east = min(east, tile_east + overlap)
-            
-            tags = {"natural": ["water", "coastline"], "waterway": ["river", "stream"], "water": True}
-            try:
-                ox.settings.user_agent = "FloodWatch-AI/2.0 (Disaster-Response-System)"
-                ox.settings.overpass_settings = "[out:json][timeout:5]{maxsize}"
-                ox.settings.requests_timeout = 5
-                if hasattr(ox.settings, "timeout"):
-                    ox.settings.timeout = 5
-                ox.settings.max_query_area_size = 500_000_000
-                
-                tile_osm_water = ox.features_from_bbox(bbox=(tile_west, tile_south, tile_east, tile_north), tags=tags)
-                if not tile_osm_water.empty:
-                    all_osm_water.append(tile_osm_water)
-                    print(f"   Tile ({i},{j}): Found {len(tile_osm_water)} water bodies")
-            except Exception as e:
-                print(f"   ⚠️ Tile ({i},{j}) OSM query notice: {e}")
-                continue
-    
-    if not all_osm_water:
-        print("   No permanent water found in any tile.")
-        return gdf
-    
-    print(f"   Merging {len(all_osm_water)} tile results...")
-    # Merge all tile results
-    combined_osm_water = gpd.GeoDataFrame(pd.concat(all_osm_water, ignore_index=True), crs="EPSG:4326")
-    combined_osm_water["geometry"] = combined_osm_water.geometry.buffer(0)
-    osm_geom = combined_osm_water.union_all()
-    
-    diff_gdf = gdf.copy()
-    diff_gdf["geometry"] = diff_gdf.geometry.difference(osm_geom)
-    diff_gdf = diff_gdf[~diff_gdf.is_empty]
-    
-    # If difference removes all polygons because water detected overlaps the river margins,
-    # retain the detected water so the user can inspect the inundation corridor!
-    if not diff_gdf.empty:
-        gdf = diff_gdf
-        print(f"✅ Tiled filtering complete. Remaining flood zones: {len(gdf)}")
-    else:
-        print("ℹ️ Delineated water is situated within riverine drainage corridor. Retaining flood features.")
-    
-    return gdf
 
 # ─────────────────────────────────────────────
 # Shared: empty response helper
@@ -566,33 +345,19 @@ EMPTY_RESPONSE = {
 # ─────────────────────────────────────────────
 @app.post("/predict")
 async def predict_flood(file: UploadFile = File(...)):
-    print(f"📡 Receiving satellite imagery: {file.filename}")
     content = await file.read()
-    with rasterio.MemoryFile(content) as memfile:
-        with memfile.open() as src:
-            image = src.read()
-            transform = src.transform
-            crs = str(src.crs) if src.crs else "EPSG:4326"
-            image = np.nan_to_num(image)
-            image = np.clip(image, -30, 0)
-            image = (image + 30) / 30.0
-    # Uploaded TIF is 2-band (VV, VH) or 4-band; reconstruct the ratio + JRC water channels.
-    water_layer = image[3] if image.shape[0] >= 4 else None
-    image_tensor = build_model_input(image[0], image[1], water_prior=water_layer)
-    predicted_mask = run_inference(image_tensor)
-    raw_polygons = [
-        shape(geom)
-        for geom, value in shapes(predicted_mask, transform=transform)
-        if value == 1.0
-    ]
-    print(f"🗺️ Found {len(raw_polygons)} raw polygons at threshold={FLOOD_THRESHOLD}.")
-    if not raw_polygons:
-        return EMPTY_RESPONSE
-    gdf = filter_polygons(raw_polygons, crs)
-    if gdf.empty:
-        return EMPTY_RESPONSE
-    features, summary = build_features(gdf)
-    return {"type": "FeatureCollection", "features": features, "summary": summary}
+
+    def analyze_upload():
+        with rasterio.MemoryFile(content) as memfile, memfile.open() as src:
+            if src.count < 2 or src.crs is None:
+                raise HTTPException(status_code=422, detail="Upload a georeferenced GeoTIFF with VV and VH bands.")
+            bands = src.read([1, 2], masked=True).astype("float32").filled(np.nan)
+            valid = np.isfinite(bands).all(axis=0)
+            bbox = transform_bounds(src.crs, "EPSG:4326", *src.bounds)
+            prior = src.read(4, masked=True).astype("float32").filled(np.nan) if src.count >= 4 else None
+            return analyze_sar_grid(bands, valid, src.transform, src.crs, bbox, uploaded_prior=prior)
+
+    return await asyncio.to_thread(analyze_upload)
 
 # ─────────────────────────────────────────────
 # Endpoint 2: Live Satellite Scan
@@ -679,78 +444,14 @@ async def optimize_response(request: OptimizationRequest):
 
 @app.post("/predict-live")
 async def predict_live(request: LiveScanRequest):
-    req_bbox = request.bbox
-    print(f"📡 Live scan bbox: {req_bbox}")
     try:
-        # 1. Query Microsoft Planetary Computer
-        catalog = Client.open(
-            "https://planetarycomputer.microsoft.com/api/stac/v1",
-            modifier=pc.sign_inplace
-        )
-        search = catalog.search(
-            collections=["sentinel-1-rtc"],
-            bbox=req_bbox,
-            datetime="2023-01-01/2026-12-31",
-            sortby=[{"field": "datetime", "direction": "desc"}],
-            limit=1
-        )
-        items = list(search.items())
-        if not items:
-            return {**EMPTY_RESPONSE, "error": "No recent Sentinel-1 data found for this region."}
-        item = items[0]
-        print(f"✅ Found satellite data from {item.datetime}")
-        # 2. Download + clip VV and VH bands
-        vv_href = item.assets["vv"].href
-        vh_href = item.assets["vh"].href
-        print("⏳ Downloading and clipping live satellite imagery...")
-        vv_ds = rioxarray.open_rasterio(vv_href)
-        vh_ds = rioxarray.open_rasterio(vh_href)
-        bbox_geom = box(*req_bbox)
-        bbox_gdf = gpd.GeoDataFrame(geometry=[bbox_geom], crs="EPSG:4326")
-        bbox_gdf_proj = bbox_gdf.to_crs(vv_ds.rio.crs)
-        proj_bbox = tuple(bbox_gdf_proj.total_bounds)
-        vv_clipped = vv_ds.rio.clip_box(*proj_bbox)
-        vh_clipped = vh_ds.rio.clip_box(*proj_bbox)
-        vv_data = vv_clipped.values.squeeze()
-        vh_data = vh_clipped.values.squeeze()
-        transform = vv_clipped.rio.transform()
-        source_crs = str(vv_ds.rio.crs)
-        # 3. Preprocess — linear power → dB → normalise
-        print("⚙️ Preprocessing radar channels...")
-        image = np.stack([vv_data, vh_data], axis=0)
-        epsilon = 1e-10
-        image = 10 * np.log10(np.clip(image, a_min=epsilon, a_max=None))
-        image = np.nan_to_num(image)
-        image = np.clip(image, -30, 0)
-        image = (image + 30) / 30.0
-        
-        # Fetch JRC Global Surface Water occurrence for this bbox
-        target_shape = (image.shape[1], image.shape[2])
-        jrc_water = fetch_jrc_gsw_occurrence_sync(req_bbox, target_shape)
-        
-        # Reconstruct the ratio + water channels the v4 model expects.
-        image_tensor = build_model_input(image[0], image[1], water_prior=jrc_water)
-        # 4. Inference
-        predicted_mask = run_inference(image_tensor)
-        # 5. Vectorise
-        raw_polygons = [
-            shape(geom)
-            for geom, value in shapes(predicted_mask, transform=transform)
-            if value == 1.0
-        ]
-        print(f"🗺️ Found {len(raw_polygons)} raw polygons at threshold={FLOOD_THRESHOLD}.")
-        if not raw_polygons:
-            return EMPTY_RESPONSE
-        # 6. Filter (size → ocean → OSM)
-        gdf = filter_polygons(raw_polygons, source_crs)
-        if gdf.empty:
-            return EMPTY_RESPONSE
-        # 7. Build GeoJSON
-        features, summary = build_features(gdf)
-        return {"type": "FeatureCollection", "features": features, "summary": summary}
+        result = await asyncio.to_thread(run_live_sentinel1_inference, request.bbox)
+        if result["status"] != "AVAILABLE":
+            return {**EMPTY_RESPONSE, "error": result["message"], "status": result["status"]}
+        return {"type": "FeatureCollection", **result}
     except Exception as e:
-        print(f"❌ Error in live scan pipeline: {e}")
-        return {**EMPTY_RESPONSE, "error": str(e)}
+        logger.warning("Live SAR scan failed: %s", type(e).__name__)
+        return {**EMPTY_RESPONSE, "error": "Could not analyze the Sentinel-1 scene."}
 
 # ─────────────────────────────────────────────
 # Endpoint 6: Real-Time Multi-Factor Flood Prediction & Disaster Management
@@ -838,7 +539,6 @@ def run_live_sentinel1_inference(bbox: List[float], stac_info: dict = None) -> D
         vh_href = stac_info.get("vh_href") or stac_info.get("assets", {}).get("vh", {}).get("href")
         scene_id = stac_info.get("scene_id")
         acquisition_time = stac_info.get("acquisition_time")
-        source_provider = "planetary_computer"
     else:
         # Fall back to STAC query if no stac_info provided
         def _process_provider(provider: str) -> Optional[Dict[str, Any]]:
@@ -863,7 +563,7 @@ def run_live_sentinel1_inference(bbox: List[float], stac_info: dict = None) -> D
                             bbox=bbox,
                             datetime="2023-01-01T00:00:00Z/2026-12-31T23:59:59Z",
                             sortby=[{"field": "datetime", "direction": "desc"}],
-                            limit=1
+                            max_items=1
                         )
                         items = list(search.items())
                         if not items:
@@ -920,78 +620,33 @@ def run_live_sentinel1_inference(bbox: List[float], stac_info: dict = None) -> D
         scene_id = stac_data["scene_id"]
         acquisition_time = stac_data["acquisition_time"]
     
-    # Download and process the SAR data
-    vv_ds = rioxarray.open_rasterio(vv_href)
-    vh_ds = rioxarray.open_rasterio(vh_href)
-    source_crs = str(vv_ds.rio.crs)
-    bbox_geom = box(*bbox)
-    bbox_gdf = gpd.GeoDataFrame(geometry=[bbox_geom], crs="EPSG:4326")
-    bbox_gdf_proj = bbox_gdf.to_crs(vv_ds.rio.crs)
-    proj_bbox = tuple(bbox_gdf_proj.total_bounds)
-    vv_clipped = vv_ds.rio.clip_box(*proj_bbox)
-    vh_clipped = vh_ds.rio.clip_box(*proj_bbox)
-    vv_data = vv_clipped.values.squeeze()
-    vh_data = vh_clipped.values.squeeze()
-    transform = vv_clipped.rio.transform()
+    # Both bands must cover the same pixels before applying a georeferenced water mask.
+    with rioxarray.open_rasterio(vv_href, masked=True) as vv_ds, rioxarray.open_rasterio(vh_href, masked=True) as vh_ds:
+        source_crs = vv_ds.rio.crs
+        proj_bbox = transform_bounds("EPSG:4326", source_crs, *bbox)
+        vv = vv_ds.rio.clip_box(*proj_bbox)
+        vh = vh_ds.rio.clip_box(*proj_bbox)
+        transform = vv.rio.transform()
+        if vv.shape != vh.shape or source_crs != vh.rio.crs or not transform.almost_equals(vh.rio.transform()):
+            return {**empty_result, "message": "The Sentinel-1 VV and VH grids do not align."}
+        image = np.stack([vv.values[0], vh.values[0]])
 
-    image = np.stack([vv_data, vh_data], axis=0)
-    epsilon = 1e-10
-    image = 10 * np.log10(np.clip(image, a_min=epsilon, a_max=None))
-    image = np.nan_to_num(image)
-    image = np.clip(image, -30, 0)
-    image = (image + 30) / 30.0
-
-    # Fetch JRC Global Surface Water occurrence for this bbox to use as 4th channel
-    # This provides genuine permanent water baseline instead of specular prior
-    target_shape = (image.shape[1], image.shape[2])  # H, W
-    jrc_water = fetch_jrc_gsw_occurrence_sync(bbox, target_shape)
-    
-    image_tensor = build_model_input(image[0], image[1], water_prior=jrc_water)
-    predicted_mask = run_inference(image_tensor)
-    raw_polygons = [
-        shape(geom)
-        for geom, value in shapes(predicted_mask, transform=transform)
-        if value == 1.0
-    ]
-    if not raw_polygons:
-        res = dict(empty_result)
-        res["status"] = "AVAILABLE"
-        res["message"] = "Sentinel-1 SAR scene analyzed: No floodwater inundation detected."
-        res["scene_id"] = scene_id
-        res["acquisition_time"] = acquisition_time
-        return res
-
-    gdf = filter_polygons(raw_polygons, source_crs)
-    if gdf.empty:
-        res = dict(empty_result)
-        res["status"] = "AVAILABLE"
-        res["message"] = "Sentinel-1 SAR scene analyzed: Filtered permanent water / dry land."
-        res["scene_id"] = scene_id
-        res["acquisition_time"] = acquisition_time
-        return res
-
-    features, summary = build_features(gdf)
-    res = {
-        "active": True,
-        "flooded_area_km2": summary.get("total_area_km2", 0.0),
-        "zones_count": summary.get("total_flood_zones", 0),
-        "severity": summary.get("overall_severity", "None"),
-        "features": features,
-        "summary": summary,
-        "status": "AVAILABLE",
+    valid = np.isfinite(image).all(axis=0) & (image > 0).all(axis=0)
+    footprint = transform_geom("EPSG:4326", source_crs, mapping(box(*bbox)))
+    valid &= geometry_mask([footprint], out_shape=valid.shape, transform=transform, invert=True)
+    image_db = 10 * np.log10(np.where(valid, image, 1.0))
+    result = analyze_sar_grid(image_db, valid, transform, source_crs, bbox)
+    summary = result["summary"]
+    return {
+        **result,
+        "active": bool(result["features"]),
+        "flooded_area_km2": summary["total_area_km2"],
+        "zones_count": summary["total_flood_zones"],
+        "severity": summary["overall_severity"],
         "scene_id": scene_id,
-        "acquisition_time": acquisition_time
-}
-    return res
+        "acquisition_time": acquisition_time,
+    }
 
-    # Try providers in order: Planetary Computer (primary, HTTPS/SAS), then AWS (fallback, S3)
-    for provider in ["planetary_computer", "aws"]:
-        result = _process_provider(provider)
-        if result:
-            return result
-      
-    # Both providers failed
-    return empty_result
 
 def run_sar_tile_inference(target_lat: float = None, target_lng: float = None, radius_km: float = 5.0):
     """Compatibility wrapper that executes live Sentinel-1 satellite inference for coordinates"""
@@ -1550,7 +1205,7 @@ def fetch_sentinel1_stac_scene(lat: float, lng: float, extent_km: float = 50.0) 
             bbox=bbox,
             datetime="2023-01-01T00:00:00Z/2026-12-31T23:59:59Z",
             sortby=[{"field": "datetime", "direction": "desc"}],
-            limit=1
+            max_items=1
         )
         items = list(search.items())
         if items:
@@ -1624,7 +1279,7 @@ def fetch_sentinel1_stac_scene(lat: float, lng: float, extent_km: float = 50.0) 
     }
 
 # ─────────────────────────────────────────────
-# Endpoint 9: Multi-Scale SAR Radar Acquisition & Inference (5km -> 50km)
+# Endpoint 9: Multi-Scale SAR Radar Acquisition & Inference (5 km core and 10 km footprint)
 _LATEST_SAR_SCAN = None
 
 # ─────────────────────────────────────────────
@@ -1636,112 +1291,48 @@ class MultiScaleSarRequest(BaseModel):
 @app.post("/api/sar-multiscale")
 async def sar_multiscale(request: MultiScaleSarRequest):
     lat, lng = request.lat, request.lng
-    print(f"🛰️ Multi-Scale SAR Radar Analysis for [{lat:.4f}, {lng:.4f}] across 5, 10, 15 km...")
+    logger.info("Multi-scale SAR analysis at %.4f, %.4f", lat, lng)
+    # The radar inference footprint is 10 km. The 5 km stage summarizes its core.
+    extents = [5, 10]
+    stage_labels = ["01 CORE (5×5 km)", "02 CATCHMENT (10×10 km)"]
+    full_bbox = get_geodesic_stage_info(lat, lng, extents[-1])["bbox"]
+    stac_info = await asyncio.to_thread(fetch_sentinel1_stac_scene, lat, lng, extents[-1])
 
-    # Use 15km as max extent (reliable for CPU inference in ~30-60s)
-    # This covers 3 stages: 5, 10, 15 km
-    extents = [5, 10, 15]
-    stage_labels = ["01 CORE (5×5 km)", "02 CATCHMENT (10×10 km)", "03 SUB-BASIN (15×15 km)"]
-
-    # 1. Authoritative live STAC catalog query for genuine Sentinel-1 scene pass (10km catchment extent)
-    stac_info = fetch_sentinel1_stac_scene(lat, lng, 10.0)
-
-    # 2. Run Sentinel-1 C-band SAR U-Net deep learning inference if imagery is cataloged
-    all_features = []
-    flooded_km2 = 0.0
-    sar_res = None
+    sar_res = {}
     sar_status = "UNAVAILABLE"
-    sar_message = ""
-
+    sar_message = stac_info.get("status_description", "No usable Sentinel-1 scene for this area.")
     if stac_info.get("status") == "AVAILABLE":
-        full_bbox = get_geodesic_stage_info(lat, lng, 10.0)["bbox"]
         try:
-            # Responsive 35s timeout for fast real-time inference
             sar_res = await asyncio.wait_for(
-                asyncio.to_thread(run_live_sentinel1_inference, full_bbox, stac_info),
-                timeout=35.0
+                asyncio.to_thread(run_live_sentinel1_inference, full_bbox, stac_info), timeout=75
             )
-            if sar_res and sar_res.get("features"):
-                all_features = sar_res["features"]
-                flooded_km2 = sar_res.get("flooded_area_km2", 0.0)
-                sar_status = "AVAILABLE"
-                sar_message = f"Sentinel-1 SAR scene analyzed across 15×15 km: {len(all_features)} inundation polygons detected ({flooded_km2:.2f} km²)"
-            elif sar_res and sar_res.get("status") == "AVAILABLE":
-                sar_status = "AVAILABLE"
-                sar_message = "Sentinel-1 SAR scene analyzed across 15×15 km: No floodwater inundation detected."
-            else:
-                sar_message = sar_res.get("message", "SAR inference completed with no features")
+            sar_status = sar_res["status"]
+            sar_message = sar_res.get("message", sar_message)
         except asyncio.TimeoutError:
-            logger.info("SAR live inference pass timed out after 90s; trying smaller 10km extent...")
-            sar_message = "SAR inference timed out (90s) for 15km extent."
-            # Fallback: try 10km extent
-            try:
-                smaller_bbox = get_geodesic_stage_info(lat, lng, 10.0)["bbox"]
-                sar_res = await asyncio.wait_for(
-                    asyncio.to_thread(run_live_sentinel1_inference, smaller_bbox, stac_info),
-                    timeout=25.0
-                )
-                if sar_res and sar_res.get("features"):
-                    all_features = sar_res["features"]
-                    flooded_km2 = sar_res.get("flooded_area_km2", 0.0)
-                    sar_status = "AVAILABLE"
-                    sar_message = f"Sentinel-1 SAR scene analyzed across 10×10 km (fallback): {len(all_features)} inundation polygons detected ({flooded_km2:.2f} km²)"
-                elif sar_res and sar_res.get("status") == "AVAILABLE":
-                    sar_status = "AVAILABLE"
-                    sar_message = "Sentinel-1 SAR scene analyzed across 10×10 km (fallback): No floodwater inundation detected."
-                else:
-                    sar_message = "SAR inference completed with no features (10km fallback)"
-            except Exception as fallback_e:
-                logger.warning(f"SAR 10km fallback also failed: {fallback_e}")
-                sar_message = f"SAR inference timed out for 15km and 10km fallback failed: {fallback_e}"
-        except Exception as e:
-            logger.warning(f"SAR live inference notice: {e}")
-            sar_message = f"SAR inference error: {e}"
-    else:
-        sar_message = stac_info.get("status_description", "No recent Sentinel-1 SAR overpass cataloged for this area.")
+            sar_message = "Sentinel-1 inference and water screening timed out."
+        except Exception:
+            logger.exception("SAR inference failed")
+            sar_message = "The Sentinel-1 scene could not be analyzed."
+
+    all_features = sar_res.get("features", [])
+    flooded_km2 = sar_res.get("flooded_area_km2", 0.0)
 
     # NO SYNTHETIC FALLBACK: If SAR unavailable, report honestly
     flood_source = "ESA_SENTINEL1_SAR_UNET" if sar_status == "AVAILABLE" else "UNAVAILABLE"
 
-    # 3. Distribute detected flood features across stages based on actual geographic location
-    # Each feature is assigned to the stage whose bbox contains its centroid
-    stage_features = [[] for _ in extents]
+    # Count each scale by where its area lies. A polygon can cross the core boundary.
+    core = box(*get_geodesic_stage_info(lat, lng, extents[0])["bbox"])
     stage_flooded_km2 = [0.0 for _ in extents]
     stage_danger_counts = [{"Low": 0, "Medium": 0, "High": 0, "Critical": 0} for _ in extents]
-
-    if all_features:
-        # Build stage bboxes for point-in-polygon checks
-        stage_bboxes = []
-        for idx, km in enumerate(extents):
-            prev_km = extents[idx - 1] if idx > 0 else 0.0
-            stage_geo = get_geodesic_stage_info(lat, lng, km, prev_km)
-            # bbox = [west, south, east, north]
-            stage_bboxes.append(stage_geo["bbox"])
-
-        for feat in all_features:
-            geom = shape(feat["geometry"])
-            centroid = geom.centroid
-            feat_lng, feat_lat = centroid.x, centroid.y
-
-            # Find which stage this feature belongs to (first stage whose bbox contains the centroid)
-            assigned_stage = None
-            for idx, bbox in enumerate(stage_bboxes):
-                if bbox[0] <= feat_lng <= bbox[2] and bbox[1] <= feat_lat <= bbox[3]:
-                    assigned_stage = idx
-                    break
-            
-            # If not in any stage (shouldn't happen since we ran on 50km), assign to last stage
-            if assigned_stage is None:
-                assigned_stage = len(extents) - 1
-
-            stage_features[assigned_stage].append(feat)
-            area = feat["properties"].get("area_km2", 0.0)
-            stage_flooded_km2[assigned_stage] += area
-            danger = feat["properties"].get("danger_level", "Low")
-            stage_danger_counts[assigned_stage][danger] += 1
+    for feature in all_features:
+        geometry = shape(feature["geometry"])
+        for idx, part in enumerate((geometry.intersection(core), geometry.difference(core))):
+            if part.area > 0:
+                area = compute_area_km2(part)
+                stage_flooded_km2[idx] += area
+                stage_danger_counts[idx][get_danger_level(area)] += 1
 
     stages = []
-    now_utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     for idx, km in enumerate(extents):
         prev_km = extents[idx - 1] if idx > 0 else 0.0
         stage_geo = get_geodesic_stage_info(lat, lng, km, prev_km)
@@ -1755,8 +1346,8 @@ async def sar_multiscale(request: MultiScaleSarRequest):
             freshness = "NOT_AVAILABLE"
 
         # Use actual flooded area from features assigned to this stage
-        stage_flood_km2 = round(stage_flooded_km2[idx], 2) if is_avail else 0.0
-        stage_zones = len(stage_features[idx]) if is_avail else 0
+        stage_flood_km2 = round(stage_flooded_km2[idx], 2) if is_avail else None
+        stage_zones = sum(stage_danger_counts[idx].values()) if is_avail else 0
         stage_danger = stage_danger_counts[idx] if is_avail else {"Low": 0, "Medium": 0, "High": 0, "Critical": 0}
 
         stages.append({
@@ -1787,18 +1378,13 @@ async def sar_multiscale(request: MultiScaleSarRequest):
         })
 
     summary = {
-        "total_flood_zones": len(all_features) if is_avail else 0,
-        "total_area_km2": round(flooded_km2, 2) if is_avail else 0.0,
-        "overall_severity": "Critical" if flooded_km2 > 5.0 else ("High" if flooded_km2 > 2.0 else "Medium") if is_avail else "Unknown",
-        "danger_breakdown": {
-            "Low": 0,
-            "Medium": 0,
-            "High": 0,
-            "Critical": 0
-        },
+        **sar_res.get("summary", EMPTY_RESPONSE["summary"]),
+        "total_area_km2": round(flooded_km2, 2) if is_avail else None,
+        "overall_severity": sar_res.get("severity", "None") if is_avail else "Unknown",
         "flood_source": flood_source,
         "sar_status": sar_status,
-        "sar_message": sar_message
+        "sar_message": sar_message,
+        "water_screening": sar_res.get("water_screening"),
     }
 
     global _LATEST_SAR_SCAN
@@ -2276,7 +1862,10 @@ async def run_progressive_stage(request: ProgressiveStageRequest, response: Resp
     
     # Run SAR for this stage
     sar_res = await sar_multiscale(MultiScaleSarRequest(lat=lat, lng=lng))
-    stage_sar = sar_res["stages"][idx] if sar_res and "stages" in sar_res else {}
+    sar_stages = sar_res.get("stages", [])
+    stage_sar = sar_stages[idx] if idx < len(sar_stages) else {"satellite_radar_sar": {
+        "status": "UNAVAILABLE", "status_description": "This stage is outside the SAR analysis footprint."
+    }}
     
     # Run Impact for this stage
     impact_res = await impact_multiscale(MultiScaleImpactRequest(lat=lat, lng=lng, estimated_depth_m=request.estimated_depth_m))
@@ -2287,9 +1876,11 @@ async def run_progressive_stage(request: ProgressiveStageRequest, response: Resp
     stage_action = action_res["tiers"][idx] if action_res and "tiers" in action_res else {}
     
     unavailable = [
-        name for name, result in (("sar", sar_res), ("impact", impact_res), ("action", action_res))
+        name for name, result in (("impact", impact_res), ("action", action_res))
         if result.get("status") == "unavailable"
     ]
+    if stage_sar["satellite_radar_sar"]["status"] == "UNAVAILABLE":
+        unavailable.insert(0, "sar")
     if len(unavailable) == 3:
         response.status_code = 503
     return {

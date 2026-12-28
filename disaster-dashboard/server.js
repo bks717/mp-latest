@@ -43,7 +43,7 @@ app.post('/api/analyze-satellite', upload.single('satelliteImage'), async (req, 
         console.log('✅ AI Engine replied. Logging to history...');
 
         // Log to SQLite
-        if (data.summary) {
+        if (data.summary && data.status !== 'UNAVAILABLE') {
             logScan({
                 scan_type: 'upload',
                 filename:  req.file.originalname,
@@ -55,6 +55,9 @@ app.post('/api/analyze-satellite', upload.single('satelliteImage'), async (req, 
 
     } catch (error) {
         console.error('🚨 Error communicating with AI Engine (upload):', error.message);
+        if (error.response?.status === 422 && typeof error.response.data?.detail === 'string') {
+            return res.status(422).json({ error: error.response.data.detail });
+        }
         res.status(500).json({ error: 'Failed to process image through AI.' });
     }
 });
@@ -80,7 +83,7 @@ app.post('/api/live-analyze', async (req, res) => {
         console.log('✅ AI Engine replied. Logging to history...');
 
         // Log to SQLite — store the centre point so the history table is informative
-        if (data.summary) {
+        if (data.summary && data.status !== 'UNAVAILABLE') {
             logScan({
                 scan_type: 'live',
                 lat:       lat  ?? null,

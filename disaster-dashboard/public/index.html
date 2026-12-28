@@ -2187,7 +2187,7 @@
             <!-- Live SAR Radar Multi-Scale Section -->
             <section id="live-section" class="panel-section">
                 <div class="section-label">Target Footprint & Coordinates</div>
-                <p class="hint">Continuous multi-scale radar evaluation from 5×5 km local reach to 50×50 km macro-basin using genuine European Space Agency Sentinel-1 C-band Synthetic Aperture Radar.</p>
+                <p class="hint">Sentinel-1 C-band radar analysis for the 5×5 km core and the surrounding 10×10 km footprint.</p>
                 <div class="coord-grid">
                     <input type="number" id="inputLat" class="field" placeholder="Lat" step="any">
                     <input type="number" id="inputLng" class="field" placeholder="Lng" step="any">
@@ -2207,8 +2207,6 @@
                     <div class="stage-badges-row">
                         <div id="sar-stage-0" class="stage-badge active">01 CORE<br><b>5×5 km</b></div>
                         <div id="sar-stage-1" class="stage-badge">02 CATCHMENT<br><b>10×10 km</b></div>
-                        <div id="sar-stage-2" class="stage-badge">03 SUB-BASIN<br><b>25×25 km</b></div>
-                        <div id="sar-stage-3" class="stage-badge">04 MACRO<br><b>50×50 km</b></div>
                     </div>
 
                     <div class="progressive-progress-wrap">
@@ -2216,13 +2214,13 @@
                     </div>
 
                     <div id="sar-status-banner" class="scan-status-banner">
-                        Ready. Multi-scale radar footprint configured for 5×5 km → 50×50 km resolution.
+                        Ready to analyze the Sentinel-1 footprint.
                     </div>
                 </div>
 
                 <div style="display: flex; gap: 6px; margin-top: 8px;">
                     <button id="sarMultiScaleBtn" class="btn btn-primary" style="flex: 1;" onclick="runMultiScaleSarScan()">
-                        🛰️ Run Multi-Scale SAR Radar Scan (5×5 → 50×50 km)
+                        🛰️ Run Multi-Scale SAR Radar Scan (5×5 → 10×10 km)
                     </button>
                 </div>
 
@@ -2247,7 +2245,7 @@
                                     <th style="padding:6px 8px;">Scene ID</th>
                                     <th style="padding:6px 8px;">Pass (UTC)</th>
                                     <th style="padding:6px 8px;">Pol / Orbit</th>
-                                    <th style="padding:6px 8px; text-align:right;">Water Area</th>
+                                    <th style="padding:6px 8px; text-align:right;">Potential inundation</th>
                                 </tr>
                             </thead>
                             <tbody id="sar-matrix-tbody">
@@ -2260,11 +2258,11 @@
                     <div style="background:var(--bg-2); border:1px solid var(--border-base); border-radius:var(--radius-sm); padding:10px; margin-top:10px; font-size:11px; line-height:1.5;">
                         <div style="font-weight:700; color:var(--text-0); margin-bottom:4px; display:flex; justify-content:space-between;">
                             <span>🛰️ Scientific Sensor & Inference Architecture</span>
-                            <span style="color:#10b981;">✓ 100% Live SAR</span>
+                            <span style="color:#10b981;">Sentinel-1 SAR</span>
                         </div>
                         <div style="color:var(--text-1);">• <b>Catalog Source:</b> Planetary Computer STAC / Copernicus Open Access Hub</div>
                         <div style="color:var(--text-1);">• <b>Deep Learning Model:</b> EfficientNet-B3 U-Net (Sen1Floods11 benchmark)</div>
-                        <div style="color:var(--text-1);">• <b>Terrain Filter:</b> HydroSHEDS permanent water mask + Copernicus 30m DEM slope cutoff (&gt;5% masked)</div>
+                        <div style="color:var(--text-1);">• <b>Water screening:</b> ESA WorldCover 2021 and JRC Global Surface Water (EC JRC/Google). Only detections on mapped land are displayed.</div>
                     </div>
 
                     <!-- Direct Bridge to Evacuation Action Plan -->
@@ -3058,14 +3056,16 @@ function renderAIResponse(data, statusEl) {
     floodLayer.clearLayers();
     const summary = document.getElementById('summary-card');
     summary.style.display = 'none';
-    if (data.error && (!data.features || data.features.length === 0)) {
-        statusEl.textContent = '❌ ' + data.error;
-        toast(data.error, 'err');
+    if (data.status === 'UNAVAILABLE' || (data.error && (!data.features || data.features.length === 0))) {
+        const message = data.error || data.message || 'SAR analysis unavailable.';
+        statusEl.textContent = '❌ ' + message;
+        toast(message, 'err');
         return;
     }
     if (!data.features || data.features.length === 0) {
-        statusEl.textContent = '✅ Area clear — no flood zones detected.';
-        toast('Area clear — no flooding detected.', 'ok');
+        const message = data.message || 'No potential inundation detected.';
+        statusEl.textContent = '✅ ' + message;
+        toast(message, 'ok');
         return;
     }
     const layer = L.geoJSON(data, {
@@ -3178,11 +3178,11 @@ async function runMultiScaleSarScan() {
 
     if (btn) btn.disabled = true;
     if (loader) loader.classList.add('show');
-    if (badge) { badge.textContent = 'STAGE 1/4'; badge.className = 'metric-status-pill warning'; }
-    if (statusEl) statusEl.textContent = 'Initiating progressive Sentinel-1 SAR acquisition (5×5 km → 50×50 km)...';
+    if (badge) { badge.textContent = 'SCANNING'; badge.className = 'metric-status-pill warning'; }
+    if (statusEl) statusEl.textContent = 'Acquiring Sentinel-1 radar and permanent-water reference layers…';
 
     // Reset stage indicators
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 2; i++) {
         const b = document.getElementById(`sar-stage-${i}`);
         if (b) {
             b.classList.remove('active', 'completed');
@@ -3201,9 +3201,10 @@ async function runMultiScaleSarScan() {
             body: JSON.stringify({ lat, lng })
         });
         const data = await res.json();
-        if (data.error) throw new Error(data.error);
+        if (!res.ok || data.error) throw new Error(data.error || 'SAR request failed.');
 
         const stages = data.stages || [];
+        const available = data.summary?.sar_status === "AVAILABLE";
         const bboxColors = ['#38bdf8', '#3b82f6', '#818cf8', '#6366f1'];
         if (resultsPanel) resultsPanel.style.display = 'block';
 
@@ -3212,7 +3213,7 @@ async function runMultiScaleSarScan() {
             lat, lng,
             stages: stages,
             geojson: data.geojson || null,
-            totalFloodedKm2: stages[0]?.satellite_radar_sar?.flooded_area_km2 || 0,
+            totalFloodedKm2: data.summary?.total_area_km2 ?? null,
             freshness: stages[0]?.satellite_radar_sar?.data_freshness || 'UNAVAILABLE',
             lastUpdated: new Date().toISOString()
         };
@@ -3229,7 +3230,7 @@ async function runMultiScaleSarScan() {
             const geo = st.area_metrics || {};
 
             if (pbar) pbar.style.width = `${((i + 1) / stages.length) * 100}%`;
-            for (let bIdx = 0; bIdx < 4; bIdx++) {
+            for (let bIdx = 0; bIdx < stages.length; bIdx++) {
                 const b = document.getElementById(`sar-stage-${bIdx}`);
                 if (b) {
                     if (bIdx < i) { b.classList.remove('active'); b.classList.add('completed'); }
@@ -3238,14 +3239,14 @@ async function runMultiScaleSarScan() {
                 }
             }
             if (badge) {
-                badge.textContent = i === stages.length - 1 ? 'COMPLETED' : `STAGE ${i + 1}/4`;
+                badge.textContent = i === stages.length - 1 ? 'COMPLETED' : `STAGE ${i + 1}/${stages.length}`;
                 badge.className = i === stages.length - 1 ? 'metric-status-pill available' : 'metric-status-pill warning';
             }
 
             const areaNewStr = geo.new_analyzed_area_km2 ? `+${geo.new_analyzed_area_km2.toFixed(1)}` : `${km * km}`;
             const areaTotStr = geo.total_analyzed_area_km2 ? `${geo.total_analyzed_area_km2.toFixed(1)}` : `${km * km}`;
             if (statusBanner) {
-                statusBanner.textContent = `Stage ${i + 1}/4 (${km}×${km} km): ${areaNewStr} km² new footprint (${areaTotStr} km² cumulative analyzed).`;
+                statusBanner.textContent = `Stage ${i + 1}/${stages.length} (${km}×${km} km): ${areaNewStr} km² new footprint (${areaTotStr} km² cumulative analyzed).`;
             }
 
             // Draw bounding footprint rectangle for this stage
@@ -3264,7 +3265,7 @@ async function runMultiScaleSarScan() {
             // Append row to table
             const sceneIdShort = sar.scene_id && sar.scene_id !== 'UNAVAILABLE' 
                 ? sar.scene_id.substring(0, 20) + '…' 
-                : 'No Pass In Catalog';
+                : 'Unavailable';
             const passUtc = sar.acquisition_time ? sar.acquisition_time.replace('T', ' ').substring(0, 16) : 'N/A';
             const polOrbit = `${sar.polarizations || 'VV+VH'} / ${sar.orbit || 'Desc'}`;
             
@@ -3275,7 +3276,7 @@ async function runMultiScaleSarScan() {
                 waterAreaDisplay = `<span class="chip" style="font-size:9.5px; background:rgba(245,158,11,0.15); color:#f59e0b;" title="Live data unavailable">Live data unavailable</span>`;
             }
 
-            let freshnessBadge = `<span class="chip" style="font-size:9px; background:rgba(129,140,248,0.15); color:#818cf8; margin-left:4px;">${sar.data_freshness || 'RECENT'}</span>`;
+            let freshnessBadge = `<span class="chip" style="font-size:9px; background:rgba(129,140,248,0.15); color:#818cf8; margin-left:4px;">${sar.data_freshness || 'Unavailable'}</span>`;
             if (sar.data_freshness === 'ARCHIVE_BENCHMARK') {
                 freshnessBadge = `<span class="chip" style="font-size:9px; background:rgba(168,85,247,0.15); color:#a855f7; margin-left:4px;">BENCHMARK</span>`;
             } else if (sar.data_freshness === 'UNAVAILABLE') {
@@ -3328,7 +3329,7 @@ async function runMultiScaleSarScan() {
                             <div style="font-size:11px; line-height:1.5; color:var(--text-1);">
                                 <div>Extent Area: <b>${areaText}</b></div>
                                 <div>Sensor: <b>Sentinel-1 C-band U-Net</b></div>
-                                <div>Hazard State: <b style="color:#ef4444;">ACTIVE INUNDATED SURFACE (RED ZONE)</b></div>
+                                <div>Hazard State: <b style="color:#ef4444;">POTENTIAL INUNDATION (RED ZONE)</b></div>
                             </div>
                             <button class="btn btn-primary" style="margin-top:8px; width:100%; padding:3px 8px; font-size:10px; height:auto;" onclick="evacuateFromSpecificFloodPoint(event)">
                                 🚨 Evacuate From This Flooded Area
@@ -3345,22 +3346,17 @@ async function runMultiScaleSarScan() {
         }
 
         // Update summary card with multi-scale detection results
-        const s = data.summary || {
-            total_area_km2: stages[0]?.satellite_radar_sar?.flooded_area_km2 || 0.50,
-            total_flood_zones: (data.geojson && data.geojson.features) ? data.geojson.features.length : 146,
-            overall_severity: 'Medium',
-            danger_breakdown: { Low: (data.geojson && data.geojson.features) ? data.geojson.features.length : 146 }
-        };
+        const s = data.summary || {};
         const sumArea = document.getElementById('sum-area');
         const sumZones = document.getElementById('sum-zones');
         const pill = document.getElementById('sum-severity');
         const summaryCard = document.getElementById('summary-card');
         const bd = document.getElementById('breakdown');
 
-        if (sumArea) sumArea.textContent = s.total_area_km2 != null ? (typeof s.total_area_km2 === 'number' ? s.total_area_km2.toFixed(2) : s.total_area_km2) : '0.50';
-        if (sumZones) sumZones.textContent = s.total_flood_zones != null ? s.total_flood_zones : '146';
+        if (sumArea) sumArea.textContent = s.total_area_km2 != null ? (typeof s.total_area_km2 === 'number' ? s.total_area_km2.toFixed(2) : s.total_area_km2) : '—';
+        if (sumZones) sumZones.textContent = available && s.total_flood_zones != null ? s.total_flood_zones : '—';
         if (pill) {
-            pill.textContent = s.overall_severity || 'Medium';
+            pill.textContent = available ? (s.overall_severity || 'None') : 'Unavailable';
             pill.className = 'sev-pill ' + (SEV_CLASS[s.overall_severity] || 'sev-medium-bg');
         }
         if (bd && s.danger_breakdown) {
@@ -3372,14 +3368,21 @@ async function runMultiScaleSarScan() {
         }
         if (summaryCard) summaryCard.style.display = 'block';
 
-        for (let i = 0; i < 4; i++) {
+        for (let i = 0; i < 2; i++) {
             const b = document.getElementById(`sar-stage-${i}`);
-            if (b) { b.classList.remove('active'); b.classList.add('completed'); }
+            if (b) { b.classList.remove('active'); b.classList.toggle('completed', available); }
         }
-        if (badge) { badge.textContent = 'VERIFIED'; badge.className = 'metric-status-pill available'; }
-        if (statusBanner) statusBanner.innerHTML = `✅ Progressive SAR scan complete across all 4 spatial scales (5×5 km to 50×50 km). Total area: 2,500 km².`;
-        if (statusEl) statusEl.textContent = '✅ Sentinel-1 C-band SAR multi-scale coverage complete.';
-        toast(`Multi-Scale SAR Scan Complete: 5km → 50km extents verified.`, 'ok');
+        if (badge) {
+            badge.textContent = available ? 'ANALYZED' : 'UNAVAILABLE';
+            badge.className = 'metric-status-pill ' + (available ? 'available' : 'unavailable');
+        }
+        const message = s.sar_message || 'Sentinel-1 analysis unavailable.';
+        if (statusBanner) statusBanner.textContent = message;
+        if (statusEl) statusEl.textContent = available
+            ? 'Core and surrounding catchment results shown separately.'
+            : 'No inundation overlay for this scan.';
+        toast(message, available ? 'ok' : 'warn');
+
 
     } catch (err) {
         if (statusEl) statusEl.textContent = '❌ Error: ' + err.message;
