@@ -52,6 +52,8 @@ class FloodRiskEngine:
         Evaluates flood risk score across all forecast horizons (T+0, T+6, T+12, T+24, T+48, T+72h)
         and synthesizes trend, peak risk, explainability, and disaster response.
         """
+        if temporal_data.get("predict_scope"):
+            return self._evaluate_dashboard_risk(temporal_data)
         factors_snapshot = temporal_data.get("current_snapshot", {})
         horizons = temporal_data.get("forecast_horizons", [])
         terrain = temporal_data.get("terrain", {})
@@ -151,6 +153,65 @@ class FloodRiskEngine:
                 "honesty_declaration": "Risk score is a transparent composite physical index, not an uncalibrated synthetic neural net."
             }
         }
+
+    def _evaluate_dashboard_risk(self, temporal):
+        """Dashboard index uses only forecast inputs with an established source."""
+        horizons = temporal["forecast_horizons"]
+        if [value["horizon_hours"] for value in horizons] != [0, 6, 12, 24, 48, 72]:
+            raise ValueError("All six prediction horizons are required")
+        timeline = []
+        for horizon in horizons:
+            score, components = self._dashboard_score(horizon, temporal["terrain"])
+            timeline.append({
+                "hours": horizon["horizon_hours"], "label": horizon["label"], "timestamp": horizon["timestamp"],
+                "risk_score": score, "severity": self._classify_severity(score), "components": components,
+                "forecast_rainfall_mm": horizon["cumulative_forecast_rain_mm"], "hourly_rain_mm": horizon["hourly_precip_mm"],
+                "river_discharge_m3s": horizon["river_discharge_m3s"], "soil_moisture": horizon["soil_moisture_surface"],
+            })
+        current = timeline[0]
+        peak = max(timeline, key=lambda item: item["risk_score"])
+        rise = peak["risk_score"] - current["risk_score"]
+        net = timeline[-1]["risk_score"] - current["risk_score"]
+        trend = "RAPIDLY_INCREASING" if rise > 18 else "GRADUALLY_INCREASING" if rise >= 6 else "DECREASING" if net <= -6 else "STABLE"
+        raw_total = sum(peak["components"].values())
+        explainability = [{"factor": key.replace("_", " ").title(), "points": points,
+                           "contribution_pct": round(100 * points / raw_total, 1) if raw_total else 0,
+                           "description": f"Contribution to the peak index at T+{peak['hours']}h."}
+                          for key, points in sorted(peak["components"].items(), key=lambda pair: -pair[1])]
+        return {
+            "current_risk_score": current["risk_score"], "current_severity": current["severity"],
+            "peak_risk_score": peak["risk_score"], "peak_severity": peak["severity"], "peak_time_hours": peak["hours"],
+            "onset_hours": next((item["hours"] for item in timeline if item["risk_score"] >= 50), None),
+            "risk_trend": trend,
+            "trend_description": f"Current {current['risk_score']}/100 · peak {peak['risk_score']}/100 · T+72h {timeline[-1]['risk_score']}/100.",
+            "risk_timeline": timeline, "explainability": explainability,
+            "model_metadata": {
+                "risk_engine": "FloodWatch screening index", "risk_score_type": "COMPOSITE_INDEX",
+                "methodology": "Modeled precipitation, seasonal discharge ratio, soil moisture and terrain, scaled from 92 points to 100.",
+                "onset_threshold": 50, "uses_satellite_for_scoring": False,
+            },
+        }
+
+    def _dashboard_score(self, horizon, terrain):
+        terrain = {**terrain, "elevation_m": max(0, terrain["elevation_m"])}
+        components = self._calculate_horizon_score(horizon, terrain, {"estimated_impervious_pct": 0})["sub_scores"]
+        components.pop("land_cover")
+        return min(100.0, round(sum(components.values()) * 100 / 92, 1)), components
+
+    def compare_dashboard_rainfall(self, temporal, forecasts):
+        """Vary precipitation alone to show its effect on the dashboard index."""
+        rows = []
+        for horizon in temporal["forecast_horizons"][1:]:
+            hour = horizon["horizon_hours"]
+            by_model = {}
+            for model, values in forecasts.items():
+                total = sum(values[:hour])
+                adjusted = {**horizon, "hourly_precip_mm": values[hour - 1], "cumulative_forecast_rain_mm": total}
+                score, _ = self._dashboard_score(adjusted, temporal["terrain"])
+                by_model[model] = {"precipitation_mm": round(total, 1), "risk_score": score}
+            rows.append({"hours": hour, "models": by_model})
+        return {"status": "AVAILABLE" if len(forecasts) == 2 else "PARTIAL" if forecasts else "UNAVAILABLE",
+                "horizons": rows}
 
     def _calculate_horizon_score(self, horizon: dict, terrain: dict, infra: dict) -> dict:
         """Calculates 0-100 score for a specific forecast horizon"""

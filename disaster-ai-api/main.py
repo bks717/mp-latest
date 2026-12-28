@@ -18,6 +18,7 @@ from rasterio.features import geometry_mask, shapes
 from rasterio.warp import transform_bounds, transform_geom
 import numpy as np
 import geopandas as gpd
+from pyproj import Geod
 from shapely.geometry import shape, mapping, box, Point, LineString
 from shapely.ops import unary_union, nearest_points
 import networkx as nx
@@ -404,24 +405,38 @@ class ForecastRequest(BaseModel):
     flood_polygons: list[dict]  # GeoJSON features
     bbox: list[float]           # [minx, miny, maxx, maxy]
     horizons: list[int] = [6, 12, 24, 48]
+    terrain_screening: bool = False
 
 @app.post("/forecast-flood")
 async def forecast_flood(request: ForecastRequest, response: Response):
     print(f"🌧️ Flood forecast for bbox: {request.bbox}, horizons: {request.horizons}")
+    if not request.horizons or any(hour < 1 or hour > 72 for hour in request.horizons):
+        raise HTTPException(status_code=422, detail="Forecast horizons must be between 1 and 72 hours.")
+    if len(request.bbox) != 4 or not all(math.isfinite(value) for value in request.bbox):
+        raise HTTPException(status_code=422, detail="Forecast bounds must contain four finite coordinates.")
+    west, south, east, north = request.bbox
+    if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
+        raise HTTPException(status_code=422, detail="Forecast bounds are invalid.")
     try:
+        if not request.flood_polygons:
+            raise HTTPException(status_code=422, detail="A scan with inundation polygons is required.")
         gdf = gpd.GeoDataFrame.from_features(request.flood_polygons)
-        if gdf.empty:
-            return {"forecasts": {}, "bbox": request.bbox, "model_type": "heuristic"}
+        if gdf.empty or not gdf.geometry.geom_type.isin(["Polygon", "MultiPolygon"]).all() or not gdf.geometry.is_valid.all():
+            raise HTTPException(status_code=422, detail="The forecast requires valid inundation polygons.")
         if gdf.crs is None:
             gdf.set_crs("EPSG:4326", inplace=True)
-        result = forecast_service.predict(gdf, request.bbox, request.horizons)
+        predict = forecast_service.predict_terrain if request.terrain_screening else forecast_service.predict
+        result = await asyncio.to_thread(predict, gdf, request.bbox, sorted(set(request.horizons)))
         if result.get("status") == "unavailable":
             response.status_code = 503
         print(f"✅ Forecast: {len(result.get('forecasts', {}))} horizons generated")
         return result
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"❌ Forecast error: {e}")
-        return {"error": str(e), "forecasts": {}, "bbox": request.bbox}
+        logger.exception("Flood spread scenario failed")
+        response.status_code = 503
+        return {"status": "unavailable", "error": "The flood spread scenario could not be generated.", "forecasts": {}, "bbox": request.bbox}
 
 # ─────────────────────────────────────────────
 # Endpoint 5: Response Optimization
@@ -661,271 +676,146 @@ def run_sar_tile_inference(target_lat: float = None, target_lng: float = None, r
 # Endpoint 7: Unified Real-Time Flood Prediction & Management
 # ─────────────────────────────────────────────
 class UnifiedPredictionRequest(BaseModel):
-    lat: float
-    lng: float
-    radius_km: float = 6.0
+    lat: float = Field(gt=-90, lt=90)
+    lng: float = Field(ge=-180, le=180)
+    radius_km: float = Field(gt=0, le=50, default=6.0)
     run_sar_inference: bool = False
+
+
+def predict_spatial_evidence(features, bbox):
+    buildings, facilities, _, available, _, roads = impact_assessor._fetch_live_osm(bbox, impact_matrix=True)
+    if not available:
+        return None
+    footprint = unary_union([shape(feature["geometry"]) for feature in features])
+    road_features = []
+    road_km = 0.0
+    if not roads.empty:
+        clipped = roads.loc[roads.intersects(footprint)].copy()
+        clipped.geometry = clipped.geometry.intersection(footprint)
+        geodesic = Geod(ellps="WGS84")
+        for _, record in clipped.iterrows():
+            length = geodesic.geometry_length(record.geometry) / 1000
+            if length <= 0:
+                continue
+            road_features.append({"type": "Feature", "geometry": mapping(record.geometry), "properties": {
+                "layer": "affected_road", "road_name": record["name"], "overlap_km": round(length, 4)
+            }})
+            road_km += length
+
+    facility_features = []
+    if not facilities.empty:
+        for _, record in facilities.loc[facilities.intersects(footprint)].iterrows():
+            facility_features.append({"type": "Feature", "geometry": mapping(record.geometry), "properties": {
+                "layer": "vulnerable_infra", "name": record["name"], "facility_type": record["infra_type"]
+            }})
+
+    building_count = 0
+    if not buildings.empty:
+        nearby = buildings.loc[buildings.intersects(footprint)]
+        building_count = int((nearby.geometry.intersection(footprint).to_crs("EPSG:6933").area > 0).sum())
+    return {
+        "features": road_features + facility_features,
+        "affected_roads_count": len(road_features),
+        "submerged_roads_km": round(road_km, 4),
+        "mapped_building_overlaps": building_count,
+        "mapped_facility_overlaps": len(facility_features),
+    }
+
+
+async def predict_sar_evidence(lat, lng, radius):
+    bbox = get_geodesic_stage_info(lat, lng, 2 * radius)["bbox"]
+
+    async def scan():
+        scene = await asyncio.to_thread(fetch_sentinel1_stac_scene, lat, lng, radius * 2)
+        if scene.get("status") != "AVAILABLE":
+            return {"status": "UNAVAILABLE", "message": scene.get("status_description", "No SAR scene found.")}
+        captured = scene.get("acquisition_time")
+        if not captured:
+            return {"status": "UNAVAILABLE", "message": "The SAR capture timestamp is unavailable."}
+        timestamp = datetime.fromisoformat(captured.replace("Z", "+00:00"))
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        age_hours = (datetime.now(timezone.utc) - timestamp).total_seconds() / 3600
+        metadata = {"scene_id": scene.get("scene_id"), "acquisition_time": timestamp.isoformat(), "data_freshness_hours": round(age_hours, 1)}
+        if age_hours < 0 or age_hours > 48:
+            return {**metadata, "status": "STALE", "message": "The latest compatible SAR capture is outside the 48-hour evidence window."}
+        result = await asyncio.to_thread(run_live_sentinel1_inference, bbox, scene)
+        return {**result, **metadata}
+
+    try:
+        return bbox, await asyncio.wait_for(scan(), timeout=90)
+    except asyncio.TimeoutError:
+        return bbox, {"status": "UNAVAILABLE", "message": "SAR inference timed out."}
+    except Exception:
+        logger.exception("Predict SAR inference unavailable")
+        return bbox, {"status": "UNAVAILABLE", "message": "SAR evidence could not be retrieved."}
+
 
 @app.post("/unified-prediction")
 @app.post("/api/unified-prediction")
 async def unified_prediction(request: UnifiedPredictionRequest, response: Response = None):
-    lat = request.lat
-    lon = request.lng
-    radius = request.radius_km
-    run_sar = request.run_sar_inference
-    print(f"🌊 Running Unified Flood Prediction for [{lat:.4f}, {lon:.4f}] (radius={radius}km, SAR={run_sar})...")
+    lat, lng, radius = request.lat, request.lng, request.radius_km
+    coordinates = {"lat": lat, "lon": lng}
     try:
-        # 1. Temporal sequence data ingestion (ECMWF past 72h + future 72h, GloFAS discharge, Copernicus DEM, OSM)
-        temporal_data = await asyncio.to_thread(temporal_engine.collect_temporal_dataset, lat, lon, radius_km=radius)
-        if temporal_data["status"] != "success":
+        temporal = await asyncio.to_thread(temporal_engine.collect_temporal_dataset, lat, lng, radius_km=radius, predict_scope=True)
+        sources = temporal["metadata"]
+        if temporal["status"] != "success":
             if response is not None:
                 response.status_code = 503
-            return {
-                "status": "unavailable",
-                "error": temporal_data["error"],
-                "coordinates": temporal_data["coordinates"],
-                "data_sources": temporal_data["metadata"],
-            }
+            return {"status": "unavailable", "error": temporal["error"], "coordinates": coordinates, "data_sources": sources}
 
-        # 1b. Fast direct enrichment with authentic National River Gauges, NASA GPM rain, and SoilGrids
-        try:
-            cur_q = temporal_data.get("current_snapshot", {}).get("river_discharge", {}).get("value", 100.0)
-            surf_sm = temporal_data.get("current_snapshot", {}).get("soil_moisture_surface", {}).get("value", 0.32)
-
-            # National Gauge (USGS / CWC)
-            usgs_g = data_collector._fetch_usgs_gauge_telemetry(lat, lon)
-            cwc_g = data_collector._fetch_cwc_india_telemetry(lat, lon, cur_q)
-            if usgs_g:
-                temporal_data["current_snapshot"]["national_river_gauge"] = {
-                    "name": "National River Gauge Telemetry (USGS NWIS)",
-                    "value": f"{usgs_g.get('site_name', 'USGS Station')} (Q: {usgs_g.get('value_m3s', '--')} m³/s, Stage: {usgs_g.get('stage_height_m', '--')} m)",
-                    "station_name": usgs_g.get("site_name"),
-                    "station_id": usgs_g.get("site_id"),
-                    "discharge_m3s": usgs_g.get("value_m3s"),
-                    "stage_height_m": usgs_g.get("stage_height_m"),
-                    "unit": "m³/s / meters",
-                    "source": "USGS National Water Information System (NWIS IV Service)",
-                    "status": "LIVE_GAUGE_TELEMETRY",
-                    "timestamp": usgs_g.get("timestamp"),
-                    "category": "Hydrological"
-                }
-            elif cwc_g:
-                temporal_data["current_snapshot"]["national_river_gauge"] = {
-                    "name": "Modelled river stage at a CWC reference station",
-                    "value": f"{cwc_g.get('station_name')} ({cwc_g.get('basin', 'Basin')}) — Level: {cwc_g.get('current_water_level_m')}m (Danger: {cwc_g.get('danger_level_m')}m)",
-                    "station_name": cwc_g.get("station_name"),
-                    "basin": cwc_g.get("basin"),
-                    "station_distance_km": cwc_g.get("station_distance_km"),
-                    "current_water_level_m": cwc_g.get("current_water_level_m"),
-                    "warning_level_m": cwc_g.get("warning_level_m"),
-                    "danger_level_m": cwc_g.get("danger_level_m"),
-                    "unit": "meters (water level)",
-                    "source": "GloFAS model discharge and CWC reference thresholds",
-                    "status": "MODEL_ESTIMATE",
-                    "category": "Hydrological"
-                }
-            else:
-                temporal_data["current_snapshot"]["national_river_gauge"] = {
-                    "name": "National River Gauge Telemetry",
-                    "value": f"GloFAS model discharge ({cur_q:.1f} m³/s)",
-                    "station_name": "GloFAS model grid cell",
-                    "discharge_m3s": round(cur_q, 1),
-                    "stage_height_m": None,
-                    "unit": "m³/s",
-                    "status": "MODEL_FORECAST",
-                    "source": "Copernicus GloFAS 4.0",
-                    "category": "Hydrological"
-                }
-
-            # NASA GPM Satellite Radar Precipitation
-            nasa_g = data_collector._fetch_nasa_gpm_precipitation(lat, lon)
-            precip_72h = temporal_data["current_snapshot"]["rainfall_72h"]["value"]
-            if nasa_g:
-                sat_rain = nasa_g.get("accumulated_satellite_rain_5d_mm", 0.0)
-                temporal_data["current_snapshot"]["nasa_satellite_precipitation"] = {
-                    "name": "Satellite Radar Precipitation (NASA GPM / MERRA-2)",
-                    "value": f"{sat_rain} mm (5-Day Satellite Rain)",
-                    "accumulated_5d_mm": sat_rain,
-                    "daily_time_series_mm": nasa_g.get("daily_time_series_mm"),
-                    "model_vs_satellite_diff_mm": round((precip_72h or 0.0) - (sat_rain * 0.6), 1),
-                    "unit": "mm",
-                    "source": "NASA Global Precipitation Measurement (GPM) / MERRA-2",
-                    "status": "LIVE_SATELLITE_RADAR",
-                    "category": "Meteorological"
-                }
-            else:
-                temporal_data["current_snapshot"]["nasa_satellite_precipitation"] = {
-                    "name": "Satellite Radar Precipitation (NASA GPM / MERRA-2)",
-                    "value": None,
-                    "accumulated_5d_mm": None,
-                    "unit": "mm",
-                    "source": "NASA Global Precipitation Measurement (GPM) / MERRA-2",
-                    "status": "UNAVAILABLE",
-                    "category": "Meteorological"
-                }
-
-            # ISRIC SoilGrids 250m
-            soil_g = data_collector._fetch_soilgrids_data(lat, lon, surf_sm)
-            soil_name = soil_g.get('texture_class') or soil_g.get('soil_type') or 'Fluvial Loam'
-            temporal_data["current_snapshot"]["soil_type"] = {
-                "name": "Soil Classification & Texture",
-                "value": f"{soil_name} (Clay {soil_g.get('clay_pct')}%, Sand {soil_g.get('sand_pct')}%, Silt {soil_g.get('silt_pct')}%)",
-                "soil_type": soil_name,
-                "clay_pct": soil_g.get("clay_pct"),
-                "sand_pct": soil_g.get("sand_pct"),
-                "silt_pct": soil_g.get("silt_pct"),
-                "infiltration_rate_mmh": soil_g.get("infiltration_rate_mmh"),
-                "unit": "USDA / FAO Soil Taxonomy",
-                "source": soil_g.get("source"),
-                "status": soil_g.get("status"),
-                "category": "Geophysical"
-            }
-
-            # WorldPop Demographic Settlement Density
-            pop_g = data_collector._fetch_worldpop_demographics(lat, lon, radius, fallback_density=120)
-            temporal_data["current_snapshot"]["population_density"] = {
-                "name": "Local Population Density",
-                "value": pop_g.get("density_km2", 120),
-                "density_km2": pop_g.get("density_km2", 120),
-                "total_catchment_population": pop_g.get("total_population"),
-                "unit": "people / km²",
-                "source": pop_g.get("source"),
-                "status": pop_g.get("status"),
-                "category": "Demographic"
-            }
-        except Exception as e:
-            print(f"⚠️ Live factors enrichment notice: {e}")
-
-        # 2. SAR U-Net Satellite Inundation Evidence (Deep Learning Component)
-        sar_res = None
-        if run_sar:
-            d_lat = radius / 111.0
-            d_lon = radius / (111.0 * max(0.2, math.cos(math.radians(lat))))
-            bbox = [round(lon - d_lon, 5), round(lat - d_lat, 5), round(lon + d_lon, 5), round(lat + d_lat, 5)]
-            try:
-                sar_res = await asyncio.wait_for(
-                    asyncio.to_thread(run_live_sentinel1_inference, bbox),
-                    timeout=90.0
-                )
-                # Validate SAR data freshness
-                if sar_res and sar_res.get("acquisition_time"):
-                    from datetime import datetime, timezone
-                    acq_time = datetime.fromisoformat(sar_res["acquisition_time"].replace('Z', '+00:00'))
-                    age_hours = (datetime.now(timezone.utc) - acq_time).total_seconds() / 3600
-                    sar_res["data_freshness_hours"] = round(age_hours, 1)
-                    sar_res["freshness_status"] = "FRESH" if age_hours <= 48 else ("STALE" if age_hours <= 168 else "EXPIRED")
-                    if age_hours > 48:
-                        logger.warning(f"SAR data age: {age_hours:.1f}h (exceeds 48h freshness threshold)")
-            except asyncio.TimeoutError:
-                logger.info("Live SAR pass timed out (90s) in unified prediction; continuing with hydrological analysis.")
-            except Exception as e:
-                logger.warning(f"Live SAR notice in unified prediction: {e}")
-
-        # 3. Transparent Multi-Factor Hydrological Flood Risk Scoring Engine
-        risk_res = risk_engine.evaluate_multi_horizon_risk(temporal_data, satellite_evidence=sar_res)
-
-        # 4. Spatial Hazard & Evacuation Infrastructure Generator
-        risk_level_map = {
-            "LOW": "Normal",
-            "MODERATE": "Moderate",
-            "HIGH": "High",
-            "SEVERE": "Critical"
-        }
-        pred_proxy = {
-            "flood_probability": risk_res["current_risk_score"] / 100.0,
-            "risk_level": risk_level_map.get(risk_res["current_severity"], "Moderate"),
-            "inundation_multiplier": 1.0 + (risk_res["current_risk_score"] / 100.0)
-        }
-        hazard_res = hazard_generator.generate_spatial_hazard(
-            lat, lon, pred_proxy, temporal_data["current_snapshot"], radius_km=radius
+        risk = risk_engine.evaluate_multi_horizon_risk(temporal)
+        comparison_inputs = await asyncio.to_thread(
+            temporal_engine.fetch_predict_rainfall_comparison, lat, lng, sources["weather_reference_time_utc"]
         )
-
-        # Merge satellite flood polygons into geojson if available
-        geojson_out = hazard_res.get("geojson", {"type": "FeatureCollection", "features": []})
-        if sar_res and sar_res.get("features"):
-            geojson_out["features"].extend(sar_res["features"])
-        
-        # Filter out evacuation routes and management plan features from Predict response
-        # These belong to the Action Plan feature, not Predict
-        geojson_out["features"] = [
-            f for f in geojson_out["features"]
-            if f.get("properties", {}).get("layer") not in ["evacuation_route", "management_plan"]
-        ]
-
-        # 5. Novel Deep Learning Multi-Horizon Forecaster & Epistemic Uncertainty (Phase 3)
-        tcn_res = None
-        try:
-            snapshot = temporal_data["current_snapshot"]
-            tcn_res = tcn_forecaster_service.forecast_timeline(
-                temporal_data.get("hourly_timeline", []),
-                current_discharge_m3s=float(snapshot["river_discharge"]["value"]),
-                mean_discharge_m3s=float(snapshot["historical_mean_discharge"]["value"])
-            )
-        except Exception as e:
-            print(f"⚠️ TCN-Attention forecast notice: {e}")
-
-        ensemble_res = None
-        try:
-            ensemble_res = deep_ensemble_predictor.predict_factors(
-                temporal_data.get("current_snapshot", {}),
-                mc_passes_per_model=2
-            )
-        except Exception as e:
-            print(f"⚠️ Deep Ensemble uncertainty notice: {e}")
+        comparison = risk_engine.compare_dashboard_rainfall(temporal, comparison_inputs)
+        sar = {"status": "NOT_REQUESTED", "message": "Satellite evidence was not requested."}
+        features = []
+        spatial = {"status": "AWAITING_SAR_EVIDENCE", "estimated_affected_area_km2": None, "affected_roads_count": None,
+                   "submerged_roads_km": None, "mapped_facility_overlaps": None, "mapped_building_overlaps": None}
+        if request.run_sar_inference:
+            bbox, sar = await predict_sar_evidence(lat, lng, radius)
+            if sar.get("status") == "AVAILABLE":
+                features = list(sar.get("features", []))
+                spatial["estimated_affected_area_km2"] = sar.get("flooded_area_km2")
+                if features:
+                    spatial["status"] = "MAPPED_ASSETS_UNAVAILABLE"
+                    try:
+                        inventory = await asyncio.wait_for(asyncio.to_thread(predict_spatial_evidence, features, bbox), timeout=68)
+                    except Exception:
+                        logger.warning("Predict mapped asset assessment unavailable", exc_info=True)
+                        inventory = None
+                    if inventory is not None:
+                        features.extend(inventory.pop("features"))
+                        spatial.update(inventory, status="ASSESSED")
+                else:
+                    spatial["status"] = "NO_SAR_DETECTIONS"
+        sources["source_status"].update(satellite=sar["status"].lower(), infrastructure=spatial["status"].lower())
 
         return {
-            "status": "success",
-            "coordinates": {"lat": lat, "lon": lon},
-            "timestamp": temporal_data["timestamp"],
+            "status": "success", "report_version": 2, "coordinates": coordinates, "radius_km": radius,
+            "timestamp": temporal["timestamp"],
             "prediction": {
-                "risk_score": risk_res["current_risk_score"],
-                "severity": risk_res["current_severity"],
-                "peak_risk_score": risk_res["peak_risk_score"],
-                "peak_severity": risk_res["peak_severity"],
-                "peak_time_hours": risk_res["peak_time_hours"],
-                "onset_hours": risk_res["onset_hours"],
-                "risk_trend": risk_res["risk_trend"],
-                "trend_description": risk_res["trend_description"],
-                "risk_timeline": risk_res["risk_timeline"]
+                "risk_score": risk["current_risk_score"], "severity": risk["current_severity"],
+                **{key: risk[key] for key in ("peak_risk_score", "peak_severity", "peak_time_hours", "onset_hours",
+                                             "risk_trend", "trend_description", "risk_timeline")},
             },
-            "tcn_attention_forecast": tcn_res,
-            "deep_ensemble_uncertainty": ensemble_res,
-            "dl_model_credentials": {
-                "sar_unet": "EfficientNet-B3 U-Net (Sen1Floods11 + Specular Water Prior)",
-                "multifactor_predictor": "Cross-Attention + Residual Multi-Task Deep Predictor (Trained, ROC-AUC: 1.0)",
-                "streamflow_lstm": "State-Handoff Encoder-Decoder LSTM (Caravan/CAMELS Spec, Mean NSE: 0.983)",
-                "tcn_attention_forecaster": "Novel Dilated Causal TCN + Multi-Head Self-Attention (125h Receptive Field)",
-                "deep_ensembles": "Deep Ensembles (M=5) + Monte Carlo Variance (Lakshminarayanan et al. NeurIPS 2017)"
-            },
-            "explainability": risk_res["explainability"],
-            "factors": temporal_data["current_snapshot"],
-            "forecast_horizons": temporal_data["forecast_horizons"],
-            "hourly_timeline": temporal_data["hourly_timeline"][:72],
-            "glofas_series": temporal_data["glofas_series"],
-            "spatial_impact": {
-                "estimated_affected_area_km2": hazard_res.get("zone_summary", {}).get("total_flooded_area_km2", 0.0),
-                "total_zones": hazard_res.get("zone_summary", {}).get("total_zones", 0),
-                "affected_roads_count": hazard_res.get("road_analysis", {}).get("submerged_roads_count", 0),
-                "submerged_roads_km": hazard_res.get("road_analysis", {}).get("submerged_length_km", 0.0),
-                "shelters_identified": len(hazard_res.get("emergency_shelters", [])),
-                "emergency_shelters": hazard_res.get("emergency_shelters", []),
-                "infrastructure_exposure": hazard_res.get("infrastructure_exposure", {})
-            },
-            "satellite_evidence": sar_res if sar_res else {
-                "active": False,
-                "dl_model": "EfficientNet-B3 U-Net (Trained on Sen1Floods11)",
-                "status": "SAR not requested — set run_sar_inference=true to activate live Sentinel-1 U-Net inference",
-                "note": "Enable SAR to overlay real-time satellite inundation polygons on the risk map."
-            },
-            "geojson": geojson_out,
-            "model_metadata": risk_res["model_metadata"],
-            "data_sources": temporal_data["metadata"]
+            "explainability": risk["explainability"], "factors": temporal["current_snapshot"],
+            "rainfall_comparison": comparison,
+            "forecast_horizons": temporal["forecast_horizons"], "hourly_timeline": temporal["hourly_timeline"],
+            "glofas_series": temporal["glofas_series"], "spatial_impact": spatial,
+            "satellite_evidence": sar,
+            "geojson": {"type": "FeatureCollection", "features": features},
+            "model_metadata": {**risk["model_metadata"],
+                               "satellite_model": "EfficientNet-B3 U-Net",
+                               "research_models": "TCN, multifactor ensemble and streamflow LSTM benchmarks in this repository use synthetic training data."},
+            "data_sources": sources,
         }
-    except Exception as e:
-        print(f"❌ Error in unified-prediction: {e}")
-        import traceback
-        traceback.print_exc()
-        return {"status": "error", "error": str(e)}
+    except Exception:
+        logger.exception("Predict assessment failed")
+        if response is not None:
+            response.status_code = 503
+        return {"status": "unavailable", "error": "The flood screening assessment could not be completed.", "coordinates": coordinates}
 
 # ─────────────────────────────────────────────
 # Endpoint 8: Autonomous Global Flood Prediction & Emerging Risk Detection

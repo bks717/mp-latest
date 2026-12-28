@@ -13,7 +13,8 @@ Data Sources (all free, open-access, no API keys required):
 import math
 import logging
 import requests
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from statistics import mean
 from typing import Dict, List, Any, Optional, Tuple
 
 from freshness_validator import get_freshness_validator
@@ -35,7 +36,7 @@ class TemporalDataEngine:
             "User-Agent": "FloodWatch-AI/2.0 (Disaster-Management-System)"
         })
 
-    def collect_temporal_dataset(self, lat: float, lon: float, radius_km: float = 6.0) -> Dict[str, Any]:
+    def collect_temporal_dataset(self, lat: float, lon: float, radius_km: float = 6.0, *, predict_scope=False) -> Dict[str, Any]:
         """
         Collects comprehensive temporal sequence data spanning past 72h to future 72h.
         Returns:
@@ -53,16 +54,16 @@ class TemporalDataEngine:
         logger.info(f"Ingesting temporal data sequence for [{lat}, {lon}] (radius={radius_km}km)...")
 
         # 1. Fetch ECMWF Hourly Weather & Soil (144 hours: past 3 days + forecast 3 days)
-        weather_res, weather_err = self._fetch_ecmwf_hourly(lat, lon)
+        weather_res, weather_err = self._fetch_ecmwf_hourly(lat, lon, predict_scope=predict_scope)
 
         # 2. Fetch Copernicus GloFAS River Telemetry & Forecast
-        glofas_res, glofas_err = self._fetch_glofas_discharge(lat, lon)
+        glofas_res, glofas_err = self._fetch_glofas_discharge(lat, lon, predict_scope=predict_scope)
 
         # 3. Fetch Copernicus 30m DEM Elevation & Slope
         topo_res, topo_err = self._fetch_terrain_stencil(lat, lon)
 
         # 4. Fetch OSM Infrastructure & Hydrology
-        osm_res, osm_err = self._fetch_osm_features(lat, lon, radius_km)
+        osm_res, osm_err = ({}, 'Spatial exposure is assessed separately') if predict_scope else self._fetch_osm_features(lat, lon, radius_km)
 
         sources = {
             "weather": "unavailable" if weather_err or not weather_res else "available",
@@ -77,7 +78,16 @@ class TemporalDataEngine:
             "infrastructure_source": "OpenStreetMap Overpass",
             "source_status": sources,
         }
-        missing = [source for source, state in sources.items() if state != "available"]
+        if predict_scope:
+            metadata.update(weather_source="Open-Meteo Forecast API (automatic model selection)",
+                            hydrology_source="Copernicus GloFAS via Open-Meteo Flood API",
+                            hydrology_valid_date_utc=glofas_res.get("forecast_series", [{}])[0].get("date"),
+                            weather_reference_time_utc=weather_res.get("reference_time"),
+                            baseline=glofas_res.get("baseline"))
+            metadata["source_errors"] = {source: error for source, error in (
+                ("weather", weather_err), ("hydrology", glofas_err), ("terrain", topo_err),
+            ) if error}
+        missing = [source for source, state in sources.items() if state != "available" and not (predict_scope and source == "infrastructure")]
         if missing:
             return {
                 "status": "unavailable",
@@ -92,12 +102,13 @@ class TemporalDataEngine:
             }
 
         # 5. Build structured forecast horizons (T+0, T+6, T+12, T+24, T+48, T+72)
-        horizons_data = self._build_forecast_horizons(weather_res, glofas_res, topo_res)
+        horizons_data = self._build_forecast_horizons(weather_res, glofas_res, topo_res, predict_scope=predict_scope)
 
         # 6. Extract comprehensive 24 factors for current moment (T+0)
-        factors_snapshot = self._extract_factors_snapshot(
-            weather_res, glofas_res, topo_res, osm_res, lat, lon, now_iso
-        )
+        if predict_scope:
+            factors_snapshot = self._predict_factors(weather_res, glofas_res, topo_res)
+        else:
+            factors_snapshot = self._extract_factors_snapshot(weather_res, glofas_res, topo_res, osm_res, lat, lon, now_iso)
 
         return {
             "status": "success",
@@ -110,16 +121,17 @@ class TemporalDataEngine:
             "terrain": topo_res,
             "infrastructure": osm_res,
             "metadata": metadata,
+            "predict_scope": predict_scope,
         }
 
-    def _fetch_ecmwf_hourly(self, lat: float, lon: float) -> Tuple[Dict[str, Any], Optional[str]]:
+    def _fetch_ecmwf_hourly(self, lat: float, lon: float, *, predict_scope=False) -> Tuple[Dict[str, Any], Optional[str]]:
         url = (
             f"https://api.open-meteo.com/v1/forecast?"
             f"latitude={lat}&longitude={lon}&"
             f"hourly=precipitation,rain,temperature_2m,relative_humidity_2m,wind_speed_10m,surface_pressure,cape,"
             f"soil_moisture_0_to_1cm,soil_moisture_1_to_3cm,soil_moisture_3_to_9cm,soil_moisture_9_to_27cm,soil_moisture_27_to_81cm&"
             f"current=temperature_2m,relative_humidity_2m,wind_speed_10m,surface_pressure,precipitation&"
-            f"past_days=3&forecast_days=4"
+            f"past_days=3&forecast_days=4&timezone=GMT"
         )
         try:
             resp = self.session.get(url, timeout=self.timeout)
@@ -146,22 +158,40 @@ class TemporalDataEngine:
                 if now_utc not in times:
                     return {}, "Current weather timestamp unavailable"
                 cur_idx = times.index(now_utc)
+                if predict_scope and data.get("utc_offset_seconds") != 0:
+                    return {}, "Weather timestamps were not returned in UTC"
                 series = (precips, temps, humidities, pressures, winds, capes, sm_0_1, sm_1_3, sm_3_9, sm_9_27)
+                if predict_scope and cur_idx >= 72 and len(times) > cur_idx + 72:
+                    start, end = cur_idx - 72, cur_idx + 73
+                    reference = datetime.fromisoformat(now_utc)
+                    expected = [(reference + timedelta(hours=offset)).isoformat(timespec="minutes") for offset in range(-72, 73)]
+                    if times[start:end] != expected:
+                        return {}, "Hourly weather data contains missing timestamps"
+                    times = times[start:end]
+                    series = tuple(values[start:end] for values in series)
+                    precips = series[0]
+                    cur_idx = 72
+                required = (series[0], series[6], series[7]) if predict_scope else series
                 if cur_idx < 72 or len(times) <= cur_idx + 72 or any(
                     len(values) < len(times) or any(
                         not isinstance(value, (int, float)) or not math.isfinite(value)
                         for value in values[:len(times)]
                     )
-                    for values in series
+                    for values in required
                 ):
                     return {}, "Incomplete hourly weather data"
 
                 timeline = []
+                def optional_value(values, index):
+                    value = values[index] if index < len(values) else None
+                    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
                 for i in range(len(times)):
-                    p, temp, rh, press, w, c_val, s0, s1, s3, s9 = (float(values[i]) for values in series)
+                    row = (optional_value(values, i) if predict_scope else float(values[i]) for values in series)
+                    p, temp, rh, press, w, c_val, s0, s1, s3, s9 = row
 
                     surf_sm = round((s0 + s1) / 2.0, 4)
-                    root_sm = round((s3 + s9) / 2.0, 4)
+                    root_sm = round((s3 + s9) / 2.0, 4) if s3 is not None and s9 is not None else None
 
                     timeline.append({
                         "time": times[i],
@@ -184,10 +214,16 @@ class TemporalDataEngine:
                 fwd_24_rain = sum(float(precips[j] or 0.0) for j in range(cur_idx, min(len(precips), cur_idx + 24)))
                 fwd_48_rain = sum(float(precips[j] or 0.0) for j in range(cur_idx, min(len(precips), cur_idx + 48)))
                 fwd_72_rain = sum(float(precips[j] or 0.0) for j in range(cur_idx, min(len(precips), cur_idx + 72)))
+                if predict_scope:
+                    if any(rain < 0 for rain in precips) or any(not 0 <= value <= 1 for layer in (series[6], series[7]) for value in layer):
+                        return {}, "Weather provider returned invalid precipitation or soil moisture"
+                    past_24_rain, past_72_rain = sum(precips[cur_idx-23:cur_idx+1]), sum(precips[cur_idx-71:cur_idx+1])
+                    fwd_24_rain, fwd_48_rain, fwd_72_rain = (sum(precips[cur_idx+1:cur_idx+1+h]) for h in (24, 48, 72))
 
                 return {
                     "current": current,
                     "cur_idx": cur_idx,
+                    "reference_time": now_utc + "Z",
                     "hourly_timeline": timeline,
                     "past_24h_mm": round(past_24_rain, 2),
                     "past_72h_mm": round(past_72_rain, 2),
@@ -200,12 +236,39 @@ class TemporalDataEngine:
             logger.warning(f"ECMWF hourly fetch error: {e}")
             return {}, str(e)
 
-    def _fetch_glofas_discharge(self, lat: float, lon: float) -> Tuple[Dict[str, Any], Optional[str]]:
+    def fetch_predict_rainfall_comparison(self, lat, lon, reference):
+        """Align both providers' preceding-hour totals to the screening run's UTC window."""
+        models = {"ecmwf_ifs025": "ECMWF IFS", "gfs_seamless": "NOAA GFS"}
+        start = datetime.fromisoformat(reference)
+        endpoints = [start + timedelta(hours=hour) for hour in range(73)]
+        params = {"latitude": lat, "longitude": lon, "hourly": "precipitation", "timezone": "GMT",
+                  "models": ",".join(models), "start_hour": endpoints[0].strftime("%Y-%m-%dT%H:%M"),
+                  "end_hour": endpoints[-1].strftime("%Y-%m-%dT%H:%M")}
+        comparisons = {}
+        try:
+            response = self.session.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=6)
+            response.raise_for_status()
+            data = response.json()
+            hourly = data.get("hourly", {})
+            times = hourly.get("time", [])
+            if data.get("utc_offset_seconds") != 0 or times != [time.strftime("%Y-%m-%dT%H:%M") for time in endpoints]:
+                return comparisons
+            for identifier, label in models.items():
+                field = f"precipitation_{identifier}"
+                values = hourly.get(field, [])[1:]
+                metric = data.get("hourly_units", {}).get(field) == "mm"
+                if metric and len(values) == 72 and all(type(value) in (int, float) and math.isfinite(value) and value >= 0 for value in values):
+                    comparisons[label] = values
+        except (requests.RequestException, ValueError, TypeError, AttributeError):
+            logger.info("Predict rainfall comparison unavailable", exc_info=True)
+        return comparisons
+
+    def _fetch_glofas_discharge(self, lat: float, lon: float, *, predict_scope=False) -> Tuple[Dict[str, Any], Optional[str]]:
         url = (
             f"https://flood-api.open-meteo.com/v1/flood?"
             f"latitude={lat}&longitude={lon}&"
             f"daily=river_discharge,river_discharge_mean,river_discharge_median,river_discharge_max,river_discharge_min&"
-            f"forecast_days=7"
+            f"forecast_days=7&timezone=GMT"
         )
         try:
             resp = self.session.get(url, timeout=self.timeout)
@@ -218,14 +281,24 @@ class TemporalDataEngine:
                 maxes = daily.get("river_discharge_max", [])
                 mins = daily.get("river_discharge_min", [])
 
-                today = datetime.now(timezone.utc).date().isoformat()
+                utc_date = datetime.now(timezone.utc).date()
+                today = utc_date.isoformat()
+                reference = None
                 if (len(times) < 4 or times[0] != today or len(discharges) < 4 or
                     any(not isinstance(q, (int, float)) or not math.isfinite(q) or q < 0 for q in discharges[:4]) or
-                    not means or not isinstance(means[0], (int, float)) or not math.isfinite(means[0]) or means[0] <= 0):
+                    (not predict_scope and (not means or not isinstance(means[0], (int, float)) or not math.isfinite(means[0]) or means[0] <= 0))):
                     return {}, "Current discharge, baseline, or 72-hour discharge forecast unavailable"
 
                 cur_q = float(discharges[0])
-                mean_q = float(means[0])
+                if predict_scope:
+                    if times[:4] != [(utc_date + timedelta(days=i)).isoformat() for i in range(4)]:
+                        return {}, "Daily GloFAS forecast contains a gap"
+                    reference = self._fetch_seasonal_reference(lat, lon, utc_date)
+                    if not reference:
+                        return {}, "Historical GloFAS seasonal reference unavailable"
+                    mean_q = reference["mean_m3s"]
+                else:
+                    mean_q = float(means[0])
                 peak_forecast_q = max([x for x in discharges if x is not None], default=cur_q)
 
                 # Freshness validation
@@ -266,6 +339,7 @@ class TemporalDataEngine:
                 return {
                     "current_discharge_m3s": cur_q,
                     "historical_mean_m3s": mean_q,
+                    "baseline": reference,
                     "peak_forecast_m3s": round(float(peak_forecast_q), 1),
                     "recurrence_2yr_m3s": round(float(mean_q * 1.45), 1),
                     "recurrence_5yr_m3s": round(float(mean_q * 1.85), 1),
@@ -280,6 +354,30 @@ class TemporalDataEngine:
         except Exception as e:
             logger.warning(f"GloFAS fetch error: {e}")
             return {}, str(e)
+
+    def _fetch_seasonal_reference(self, lat, lon, valid_date):
+        # Use complete years from the provider's consolidated reanalysis period.
+        start, end = "2017-01-01", "2021-12-31"
+        response = self.session.get(
+            "https://flood-api.open-meteo.com/v1/flood",
+            params={"latitude": lat, "longitude": lon, "start_date": start, "end_date": end,
+                    "daily": "river_discharge", "timezone": "GMT"}, timeout=self.timeout,
+        )
+        response.raise_for_status()
+        daily = response.json().get("daily", {})
+        center = date(2000, valid_date.month, valid_date.day)
+        samples = {}
+        for stamp, discharge in zip(daily.get("time", []), daily.get("river_discharge", [])):
+            if start <= stamp <= end and isinstance(discharge, (int, float)) and math.isfinite(discharge) and discharge >= 0:
+                day = date.fromisoformat(stamp)
+                offset = abs((date(2000, day.month, day.day) - center).days)
+                if min(offset, 366 - offset) <= 15:
+                    samples[stamp] = discharge
+        if len(samples) < 100 or len({stamp[:4] for stamp in samples}) < 4:
+            return None
+        baseline = mean(samples.values())
+        return {"mean_m3s": baseline, "start_date": start, "end_date": end, "sample_days": len(samples),
+                "seasonal_window_days": 31, "source": "Copernicus GloFAS daily reanalysis via Open-Meteo"} if baseline > 0 else None
 
     def _fetch_terrain_stencil(self, lat: float, lon: float) -> Tuple[Dict[str, Any], Optional[str]]:
         d_deg = 0.005  # ~550m offset
@@ -390,7 +488,7 @@ class TemporalDataEngine:
             "reason": "OpenStreetMap Overpass servers unreachable or timed out."
         }, "OSM Server Timeout - Data Unavailable"
 
-    def _build_forecast_horizons(self, weather_res: dict, glofas_res: dict, topo_res: dict) -> List[Dict[str, Any]]:
+    def _build_forecast_horizons(self, weather_res: dict, glofas_res: dict, topo_res: dict, *, predict_scope=False) -> List[Dict[str, Any]]:
         """
         Builds concrete forecast horizon evaluation blocks for T+0, T+6, T+12, T+24, T+48, T+72h.
         Each horizon incorporates ECMWF forecast precipitation and GloFAS river discharge.
@@ -425,6 +523,22 @@ class TemporalDataEngine:
             if h >= 12 and cum_rain > 20:
                 q_at_h += (cum_rain * 4.5)  # Physical runoff contribution proxy
 
+            if predict_scope:
+                cum_rain = sum(item["precipitation_mm"] for item in timeline[cur_idx + 1:cur_idx + h + 1])
+                forecast_date = point["time"][:10]
+                day_offset = (date.fromisoformat(forecast_date) - date.fromisoformat(glofas_series[0]["date"])).days
+                if not 0 <= day_offset < len(glofas_series) or glofas_series[day_offset]["date"] != forecast_date:
+                    raise ValueError("Weather and river forecast dates do not align")
+                q_at_h = glofas_series[day_offset]["discharge_m3s"]
+                horizons.append({
+                    "horizon_hours": h, "label": f"T+{h}h", "timestamp": point["time"] + "Z",
+                    "hourly_precip_mm": point["precipitation_mm"],
+                    "cumulative_forecast_rain_mm": round(cum_rain, 1),
+                    "soil_moisture_surface": point["soil_moisture_surface"],
+                    "river_discharge_m3s": q_at_h, "river_discharge_ratio": q_at_h / glofas_mean_q,
+                })
+                continue
+
             horizons.append({
                 "horizon_hours": h,
                 "label": f"T+{h}h" if h > 0 else "Current (T+0)",
@@ -441,8 +555,43 @@ class TemporalDataEngine:
                 "cape_j_kg": round(float(point.get("cape_j_kg", 0.0)), 1),
                 "convective_instability": "Severe Thunderstorm Potential" if float(point.get("cape_j_kg", 0.0)) > 1500 else ("Moderate Instability" if float(point.get("cape_j_kg", 0.0)) > 500 else "Stable")
             })
-
         return horizons
+
+    def _predict_factors(self, weather, glofas, terrain):
+        point = weather["hourly_timeline"][weather["cur_idx"]]
+        water = "Copernicus GloFAS via Open-Meteo"
+        model = "Open-Meteo weather model data"
+        reference = weather["reference_time"]
+        valid_date = glofas["forecast_series"][0]["date"]
+        baseline = glofas["baseline"]
+        discharge = glofas["current_discharge_m3s"]
+        values = {
+            "rainfall_24h": ("Modeled precipitation over the past 24 hours", weather["past_24h_mm"], "mm", model, "MODELED_WEATHER", reference),
+            "rainfall_72h": ("Modeled precipitation over the past 72 hours", weather["past_72h_mm"], "mm", model, "MODELED_WEATHER", reference),
+            "rainfall_forecast_24h": ("Forecast precipitation over the next 24 hours", weather["forecast_24h_mm"], "mm", model, "MODEL_FORECAST", reference),
+            "rainfall_intensity": ("Precipitation in the preceding hour", point["precipitation_mm"], "mm", model, "MODELED_WEATHER", reference),
+            "river_discharge": ("Daily modeled river discharge", discharge, "m³/s", water, "MODEL_FORECAST", valid_date),
+            "historical_mean_discharge": ("Seasonal mean discharge, 2017–2021", baseline["mean_m3s"], "m³/s", baseline["source"], "HISTORICAL_REANALYSIS", None),
+            "discharge_ratio": ("Discharge relative to seasonal mean", round(discharge / baseline["mean_m3s"], 2), "×", water, "DERIVED", valid_date),
+            "elevation": ("Surface elevation", terrain["elevation_m"], "m", "Copernicus DEM", "STATIC_DATASET", None),
+            "slope": ("Local slope estimate", terrain["slope_pct"], "%", "Derived from Copernicus DEM stencil", "DERIVED", None),
+            "topographic_wetness_index": ("Terrain wetness proxy", terrain["topographic_wetness_index"], "index", "Derived from Copernicus DEM stencil", "DERIVED", None),
+        }
+        for key, field, name, unit in (
+            ("temperature", "temperature_c", "Air temperature", "°C"),
+            ("humidity", "relative_humidity_pct", "Relative humidity", "%"),
+            ("atmospheric_pressure", "surface_pressure_hpa", "Surface pressure", "hPa"),
+            ("wind_speed", "wind_speed_kmh", "Wind speed", "km/h"),
+            ("atmospheric_instability_cape", "cape_j_kg", "Convective available potential energy", "J/kg"),
+            ("soil_moisture_surface", "soil_moisture_surface", "Shallow soil moisture", "m³/m³"),
+            ("soil_moisture_root", "soil_moisture_root", "Deeper soil moisture", "m³/m³"),
+        ):
+            values[key] = (name, point[field], unit, model, "MODELED_WEATHER", reference)
+        return {
+            key: {"name": name, "value": value, "unit": unit, "source": source,
+                  "status": status if value is not None else "UNAVAILABLE", "timestamp": timestamp}
+            for key, (name, value, unit, source, status, timestamp) in values.items()
+        }
 
     def _extract_factors_snapshot(self, weather: dict, glofas: dict, topo: dict, osm: dict, lat: float, lon: float, now_iso: str) -> Dict[str, Any]:
         """Formats the comprehensive 24 factors for the current live instant"""

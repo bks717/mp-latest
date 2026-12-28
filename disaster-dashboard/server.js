@@ -108,32 +108,33 @@ app.post('/api/live-analyze', async (req, res) => {
 app.post('/api/unified-prediction', async (req, res) => {
     try {
         const { lat, lng, radius_km, run_sar_inference } = req.body;
-        console.log(`🌊 Unified Prediction Request for [${lat}, ${lng}] (radius=${radius_km || 6}km, SAR=${!!run_sar_inference})...`);
-
-        if (lat == null || lng == null) {
-            return res.status(400).json({ error: 'lat and lng coordinates are required.' });
+        const numeric = value => typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN;
+        const latitude = numeric(lat);
+        const longitude = numeric(lng);
+        const radius = numeric(radius_km ?? 6);
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) >= 90 || Math.abs(longitude) > 180 ||
+            !Number.isFinite(radius) || radius <= 0 || radius > 50 || (run_sar_inference != null && typeof run_sar_inference !== 'boolean')) {
+            return res.status(400).json({ error: 'Enter valid latitude and longitude, a radius from above 0 to 50 km, and a boolean SAR option.' });
         }
 
         const aiResponse = await axios.post(
             AI_API_URL + '/unified-prediction',
             {
-                lat: parseFloat(lat),
-                lng: parseFloat(lng),
-                radius_km: parseFloat(radius_km || 6.0),
-                run_sar_inference: !!run_sar_inference
+                lat: latitude,
+                lng: longitude,
+                radius_km: radius,
+                run_sar_inference: run_sar_inference ?? false
             },
             { timeout: 300_000, validateStatus: status => status === 200 || status === 503 }
         );
 
         const data = aiResponse.data;
+        if (res.destroyed) return;
         if (data.status === 'success') {
             // Save complete prediction snapshot to MongoDB
             const savedDoc = await predictionStore.savePrediction({
-                location: {
-                    lat: parseFloat(lat),
-                    lng: parseFloat(lng),
-                    radius_km: parseFloat(radius_km || 6.0)
-                },
+                report_version: data.report_version,
+                location: {lat: latitude, lng: longitude, radius_km: radius},
                 timestamp: data.timestamp || new Date().toISOString(),
                 prediction: data.prediction,
                 explainability: data.explainability,
@@ -142,11 +143,14 @@ app.post('/api/unified-prediction', async (req, res) => {
                 spatial_impact: data.spatial_impact,
                 management_response: data.management_response,
                 satellite_evidence: data.satellite_evidence,
-                model_metadata: data.model_metadata
+                model_metadata: data.model_metadata,
+                data_sources: data.data_sources,
+                rainfall_comparison: data.rainfall_comparison,
+                geojson: data.geojson,
             });
 
             data._id = savedDoc._id;
-            console.log(`💾 Persisted prediction to MongoDB (ID: ${savedDoc._id}, Risk: ${data.prediction?.risk_score}/100 [${data.prediction?.severity}])`);
+            data.storage = savedDoc.storage;
         }
 
         res.status(aiResponse.status).json(data);
@@ -159,8 +163,16 @@ app.post('/api/unified-prediction', async (req, res) => {
 // GET /api/prediction-history
 app.get('/api/prediction-history', async (req, res) => {
     try {
-        const { lat, lng, limit } = req.query;
-        const history = await predictionStore.getHistory({ lat, lng, limit: limit || 20 });
+        const { lat, lng, limit = 20 } = req.query;
+        if (lat != null || lng != null) {
+            if (typeof lat !== 'string' || !lat.trim() || typeof lng !== 'string' || !lng.trim() ||
+                !Number.isFinite(Number(lat)) || Math.abs(Number(lat)) > 90 || !Number.isFinite(Number(lng)) || Math.abs(Number(lng)) > 180) {
+                return res.status(400).json({ error: 'Provide both valid history coordinates.' });
+            }
+        }
+        const count = Number(limit);
+        if (!Number.isInteger(count) || count < 1 || count > 100) return res.status(400).json({ error: 'History limit must be between 1 and 100.' });
+        const history = await predictionStore.getHistory({ lat, lng, limit: count });
         res.json({ history });
     } catch (error) {
         res.status(500).json({ error: 'Failed to fetch prediction history: ' + error.message });
@@ -613,7 +625,7 @@ app.post('/api/forecast-flood', async (req, res) => {
     try {
         console.log('🌧️ Flood forecast request — forwarding to AI Engine...');
         
-        const { flood_polygons, bbox, horizons } = req.body;
+        const { flood_polygons, bbox, horizons, terrain_screening } = req.body;
         
         if (!flood_polygons || !Array.isArray(flood_polygons) || !bbox) {
             return res.status(400).json({ error: 'flood_polygons (array) and bbox are required.' });
@@ -621,10 +633,14 @@ app.post('/api/forecast-flood', async (req, res) => {
 
         const aiResponse = await axios.post(
             AI_API_URL + '/forecast-flood',
-            { flood_polygons, bbox, horizons: horizons ?? [6, 12, 24, 48] },
-            { timeout: 300_000, validateStatus: status => status === 200 || status === 503 }
+            { flood_polygons, bbox, horizons: horizons ?? [6, 12, 24, 48], terrain_screening: terrain_screening === true },
+            { timeout: 300_000, validateStatus: status => [200, 422, 503].includes(status) }
         );
 
+        if (aiResponse.status === 422) {
+            const detail = aiResponse.data?.detail;
+            return res.status(422).json({ error: typeof detail === 'string' ? detail : 'Invalid forecast inputs.' });
+        }
         res.status(aiResponse.status).json(aiResponse.data);
 
     } catch (error) {
@@ -689,11 +705,45 @@ function extractCenter(geometry) {
     return null;
 }
 
-// ── Copernicus GloFAS River Gauges & Hydrological Telemetry ────────────────
+async function nearbyUsgsDischarge(lat, lng, requestedAt) {
+    // The USGS service covers U.S. locations, including Alaska, Hawaii and territories.
+    if (lat < 13 || lat > 73 || (lng > -60 && lng < 140)) return null;
+    const latRange = 10 / 111.2;
+    const lonScale = Math.cos(lat * Math.PI / 180);
+    const lonRange = latRange / lonScale;
+    const {data} = await axios.get('https://api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items', {
+        timeout: 5000,
+        params: { f: 'json', parameter_code: '00060', limit: 100,
+            bbox: [Math.max(-180, lng - lonRange), lat - latRange, Math.min(180, lng + lonRange), lat + latRange].join(',') },
+    });
+    let nearby = null;
+    for (const feature of data.features || []) {
+        const p = feature.properties || {};
+        const [x, y] = feature.geometry?.coordinates || [];
+        const observed = Date.parse(p.time);
+        const age = requestedAt.getTime() - observed;
+        const distance = 111.2 * Math.hypot(y - lat, (x - lng) * lonScale);
+        const value = p.value == null || String(p.value).trim() === '' ? NaN : Number(p.value);
+        if (!Number.isFinite(distance) || distance > 10 || !Number.isFinite(observed) || age < -120000 || age > 6 * 3600000 ||
+            !Number.isFinite(value) || value < 0 || p.parameter_code !== '00060' || p.unit_of_measure !== 'ft^3/s' ||
+            !/^USGS-\d+$/.test(p.monitoring_location_id || '') || (nearby && distance >= nearby.distance)) continue;
+        nearby = {
+            distance,
+            observation: {
+                station_id: p.monitoring_location_id, lat: y, lng: x, distance_km: Number(distance.toFixed(2)),
+                discharge_m3s: Number((value * 0.028316846592).toFixed(3)), observed_at_utc: new Date(observed).toISOString(),
+                provisional: p.approval_status !== 'Approved', source: 'USGS Water Data',
+            },
+        };
+    }
+    return nearby?.observation ?? null;
+}
+
+// ── Copernicus GloFAS River Flow & Nearby Gauge Observations ────────────────
 app.all(['/api/hydrology-station', '/api/drone-recon'], async (req, res) => {
     try {
-        let lat = parseFloat(req.query?.lat || req.body?.lat);
-        let lng = parseFloat(req.query?.lng || req.body?.lng);
+        let lat = parseFloat(req.query?.lat ?? req.body?.lat);
+        let lng = parseFloat(req.query?.lng ?? req.body?.lng);
 
         if (isNaN(lat) || isNaN(lng)) {
             const flood_features = req.body?.flood_features;
@@ -709,129 +759,103 @@ app.all(['/api/hydrology-station', '/api/drone-recon'], async (req, res) => {
             }
         }
 
-        if (isNaN(lat) || isNaN(lng)) {
-            return res.status(400).json({ error: 'Valid latitude and longitude are required for live Copernicus GloFAS telemetry.' });
+        if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+            return res.status(400).json({ error: 'Valid latitude and longitude are required.' });
         }
 
-        console.log(`🌊 Fetching live Copernicus GloFAS river discharge & telemetry for [${lat.toFixed(4)}, ${lng.toFixed(4)}]...`);
-
-        // 1. Copernicus GloFAS River Discharge via Open-Meteo Flood API
-        const glofasUrl = `https://flood-api.open-meteo.com/v1/flood?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&daily=river_discharge,river_discharge_mean,river_discharge_max,river_discharge_median&forecast_days=7`;
-        
-        // 2. ECMWF Atmospheric Weather & Soil Moisture
-        const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&current=precipitation,soil_moisture_0_to_1cm`;
-
-        // 3. Copernicus DEM Elevation
-        const demUrl = `https://api.open-meteo.com/v1/elevation?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}`;
-
-        const [glofasRes, weatherRes, demRes] = await Promise.allSettled([
-            axios.get(glofasUrl, { timeout: 8000, headers: { 'User-Agent': 'FloodWatch/2.0' } }),
-            axios.get(weatherUrl, { timeout: 8000, headers: { 'User-Agent': 'FloodWatch/2.0' } }),
-            axios.get(demUrl, { timeout: 6000, headers: { 'User-Agent': 'FloodWatch/2.0' } })
+        const requestedAt = new Date();
+        const coordinates = `latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}`;
+        const [glofasRes, weatherRes, demRes, usgsRes] = await Promise.allSettled([
+            axios.get(`https://flood-api.open-meteo.com/v1/flood?${coordinates}&daily=river_discharge,river_discharge_mean,river_discharge_p25,river_discharge_p75&forecast_days=7&timezone=GMT`, {timeout: 8000}),
+            axios.get(`https://api.open-meteo.com/v1/forecast?${coordinates}&current=precipitation,soil_moisture_0_to_1cm&timezone=GMT`, {timeout: 8000}),
+            axios.get(`https://api.open-meteo.com/v1/elevation?${coordinates}`, {timeout: 6000}),
+            nearbyUsgsDischarge(lat, lng, requestedAt),
         ]);
 
-        const glofasData = glofasRes.status === 'fulfilled' ? glofasRes.value.data : null;
-        const weatherData = weatherRes.status === 'fulfilled' ? weatherRes.value.data : null;
-        const demData = demRes.status === 'fulfilled' ? demRes.value.data : null;
+        const glofas = glofasRes.value?.data;
+        const dayMs = 24 * 60 * 60 * 1000;
+        const daily = glofas?.daily;
+        const dates = Array.isArray(daily?.time) ? daily.time : [];
+        const discharge = value => Number.isFinite(value) && value >= 0 ? value : null;
+        const forecastSeries = Array.from({length: 7}, (_, i) => {
+            const date = new Date(requestedAt.getTime() + i * dayMs).toISOString().slice(0, 10);
+            const index = dates.indexOf(date);
+            const p25 = discharge(daily?.river_discharge_p25?.[index]);
+            const p75 = discharge(daily?.river_discharge_p75?.[index]);
+            const rangeAvailable = p25 != null && p75 != null && p25 <= p75;
+            return {
+                date,
+                discharge_m3s: discharge(daily?.river_discharge?.[index]),
+                ensemble_mean_m3s: discharge(daily?.river_discharge_mean?.[index]),
+                ensemble_p25_m3s: rangeAvailable ? p25 : null,
+                ensemble_p75_m3s: rangeAvailable ? p75 : null,
+            };
+        });
 
-        const dates = glofasData?.daily?.time || [];
-        const discharges = glofasData?.daily?.river_discharge || [];
-        const means = glofasData?.daily?.river_discharge_mean || [];
-        const maxes = glofasData?.daily?.river_discharge_max || [];
-
-        const currentDischarge = discharges[0];
-        const currentMean = means[0];
-        const today = new Date().toISOString().slice(0, 10);
-        if (dates[0] !== today || !Number.isFinite(currentDischarge) || currentDischarge < 0 ||
-            !Number.isFinite(currentMean) || currentMean <= 0) {
+        const today = forecastSeries[0];
+        const modelAvailable = today.discharge_m3s != null && Number.isFinite(glofas?.latitude) && Number.isFinite(glofas?.longitude) &&
+            glofas?.utc_offset_seconds === 0 && ['m³/s', 'm3/s'].includes(glofas?.daily_units?.river_discharge);
+        const observation = usgsRes.value ?? null;
+        if (!modelAvailable && !observation) {
             return res.status(503).json({
                 status: 'unavailable',
-                error: 'Current GloFAS discharge or its baseline is unavailable.',
-                data_source: { is_live_telemetry: false }
+                error: 'Today’s GloFAS forecast and recent nearby USGS observations are unavailable for this target.',
+                data_source: { is_live_telemetry: false, river_data_class: 'MODEL_FORECAST' },
             });
         }
-        const peakDischarge = Math.max(...discharges.filter(value => Number.isFinite(value) && value >= 0));
-
-        const soilMoisture = weatherData?.current?.soil_moisture_0_to_1cm ?? null;
-        const currentPrecip = weatherData?.current?.precipitation ?? null;
-        const elevationM = demData?.elevation?.[0] ?? null;
-
-        const flowRatio = currentMean > 0 ? (currentDischarge / currentMean) : 1.0;
-        const flowAnomalyPct = ((currentDischarge - currentMean) / (currentMean || 1)) * 100;
-
-        let alertStage = 'NORMAL';
-        let alertBadge = 'Normal Seasonal Flow';
-        let alertColor = '#10b981';
-        let alertDescription = 'River flow is within normal historical baseline for this catchment basin.';
-
-        if (flowRatio >= 1.85) {
-            alertStage = 'SEVERE_FLOOD';
-            alertBadge = 'Severe Flood Warning (5-Yr+ Recurrence)';
-            alertColor = '#ef4444';
-            alertDescription = 'River discharge significantly exceeds critical threshold. High probability of extensive floodplain inundation.';
-        } else if (flowRatio >= 1.45) {
-            alertStage = 'MODERATE_FLOOD';
-            alertBadge = 'Flood Advisory (2-Yr Recurrence)';
-            alertColor = '#f97316';
-            alertDescription = 'River discharge exceeds 2-year recurrence capacity. Embankments and low-lying agrarian zones at risk.';
-        } else if (flowRatio >= 1.15) {
-            alertStage = 'BANKFULL';
-            alertBadge = 'Bankfull / High Flow Alert';
-            alertColor = '#eab308';
-            alertDescription = 'River channel flowing near full capacity. Minor bank overtopping expected in localized depression zones.';
-        }
-
-        const forecastSeries = dates.map((date, idx) => ({
-            date,
-            discharge_m3s: discharges[idx] != null ? parseFloat(discharges[idx].toFixed(1)) : null,
-            mean_m3s: means[idx] != null ? parseFloat(means[idx].toFixed(1)) : null,
-            max_m3s: maxes[idx] != null ? parseFloat(maxes[idx].toFixed(1)) : null
-        }));
-
+        const availableDays = modelAvailable ? forecastSeries.filter(day => day.discharge_m3s != null) : [];
+        const peak = availableDays.reduce((highest, day) => !highest || day.discharge_m3s > highest.discharge_m3s ? day : highest, null);
+        const weather = weatherRes.value?.data;
+        const weatherTime = weather?.utc_offset_seconds === 0 && typeof weather.current?.time === 'string'
+            ? Date.parse(weather.current.time + 'Z') : NaN;
+        const weatherUsable = Number.isFinite(weatherTime) && Math.abs(requestedAt.getTime() - weatherTime) <= 3600000;
+        const soilMoisture = weatherUsable ? discharge(weather.current.soil_moisture_0_to_1cm) : null;
+        const precipitation = weatherUsable && weather.current_units?.precipitation === 'mm'
+            ? discharge(weather.current.precipitation) : null;
+        const elevation = demRes.value?.data?.elevation?.[0];
+        const complete = modelAvailable && forecastSeries.every(day => day.discharge_m3s != null && day.ensemble_mean_m3s != null &&
+            day.ensemble_p25_m3s != null) && soilMoisture != null && soilMoisture <= 1 && precipitation != null && Number.isFinite(elevation);
+        const gridLat = glofas?.latitude;
+        const gridLng = glofas?.longitude;
+        const coordinatesLabel = modelAvailable ? `${gridLat.toFixed(4)}°, ${gridLng.toFixed(4)}°` : null;
+        const recommendation = 'Review the modeled discharge and ensemble range alongside authoritative local gauge readings and advisories.';
         const responseData = {
-            status: [soilMoisture, currentPrecip, elevationM].every(Number.isFinite) ? 'success' : 'partial',
-            station: {
-                name: 'Copernicus GloFAS model grid cell',
-                lat: parseFloat(lat.toFixed(4)),
-                lng: parseFloat(lng.toFixed(4)),
-                elevation_m: elevationM,
-                coordinates: `${Math.abs(lat).toFixed(4)}° ${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lng).toFixed(4)}° ${lng >= 0 ? 'E' : 'W'}`
-            },
+            status: complete ? 'success' : 'partial',
+            station: modelAvailable ? {
+                name: 'Copernicus GloFAS model cell', lat: gridLat, lng: gridLng, coordinates: coordinatesLabel,
+                elevation_m: Number.isFinite(elevation) ? elevation : null,
+            } : null,
+            requested_target: {lat, lng},
+            observation,
+            observation_status: observation ? 'available' : usgsRes.status === 'rejected' ? 'unavailable' : 'no_recent_observation',
             hydrology: {
-                current_discharge_m3s: parseFloat(currentDischarge.toFixed(1)),
-                historical_mean_m3s: parseFloat(currentMean.toFixed(1)),
-                peak_forecast_m3s: parseFloat(peakDischarge.toFixed(1)),
-                flow_anomaly_pct: parseFloat(flowAnomalyPct.toFixed(1)),
-                alert_stage: alertStage,
-                alert_badge: alertBadge,
-                alert_color: alertColor,
-                alert_description: alertDescription,
-                soil_moisture_m3m3: Number.isFinite(soilMoisture) ? Number(soilMoisture.toFixed(3)) : null,
-                precipitation_rate_mmh: Number.isFinite(currentPrecip) ? Number(currentPrecip.toFixed(1)) : null
+                current_discharge_m3s: modelAvailable ? today.discharge_m3s : null,
+                ensemble_mean_m3s: modelAvailable ? today.ensemble_mean_m3s : null,
+                ensemble_p25_m3s: modelAvailable ? today.ensemble_p25_m3s : null,
+                ensemble_p75_m3s: modelAvailable ? today.ensemble_p75_m3s : null,
+                peak_forecast_m3s: peak?.discharge_m3s ?? null, peak_forecast_date_utc: peak?.date ?? null, forecast_days_available: availableDays.length,
+                soil_moisture_m3m3: soilMoisture != null && soilMoisture <= 1 ? soilMoisture : null,
+                precipitation_mm: precipitation,
+                precipitation_period_seconds: precipitation != null ? weather.current.interval ?? null : null,
             },
-            forecast_7day: forecastSeries,
+            forecast_7day: modelAvailable ? forecastSeries : [],
             data_source: {
-                river_model: 'European Commission Copernicus GloFAS (ECMWF)',
-                atmospheric_model: 'ECMWF Integrated Forecasting System (IFS)',
-                elevation_model: 'Copernicus 30m Global DEM',
-                is_live_telemetry: false,
-                river_data_class: 'MODEL_FORECAST',
-                river_valid_date_utc: dates[0],
-                attribution: 'Open Access / European Centre for Medium-Range Weather Forecasts'
+                river_model: 'Copernicus GloFAS via Open-Meteo Flood API',
+                atmospheric_model: 'Open-Meteo Forecast API (automatic model selection)',
+                elevation_model: 'Copernicus DEM via Open-Meteo Elevation API (requested coordinates)',
+                is_live_telemetry: false, river_data_class: 'MODEL_FORECAST',
+                river_valid_date_utc: modelAvailable ? today.date : null, retrieved_at_utc: new Date().toISOString(),
+                weather_valid_time_utc: weatherUsable ? new Date(weatherTime).toISOString() : null,
             },
-            // Compatibility mappings
-            sector: {
-                name: `Copernicus GloFAS Telemetry Basin`,
-                coordinates: `${Math.abs(lat).toFixed(4)}° ${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lng).toFixed(4)}° ${lng >= 0 ? 'E' : 'W'}`
-            },
-            recommendation: alertDescription
+            sector: modelAvailable ? {name: 'GloFAS model cell', coordinates: coordinatesLabel} : null,
+            recommendation,
         };
 
         res.json(responseData);
 
     } catch (error) {
-        console.error('🚨 Error in hydrology station:', error);
-        res.status(500).json({ error: 'Failed to fetch Copernicus GloFAS river telemetry: ' + error.message });
+        console.error('Hydrology query failed:', error.message);
+        res.status(503).json({ status: 'unavailable', error: 'GloFAS river model data could not be loaded.' });
     }
 });
 

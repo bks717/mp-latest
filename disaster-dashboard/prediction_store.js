@@ -93,7 +93,8 @@ async function savePrediction(doc) {
     const record = {
         ...doc,
         timestamp,
-        created_at: new Date()
+        created_at: new Date(),
+        storage: 'mongodb',
     };
 
     if (isConnected && predictionsCol) {
@@ -106,7 +107,7 @@ async function savePrediction(doc) {
     }
 
     // Fallback to in-memory store
-    const fallbackRecord = { ...record, _id: new ObjectId() };
+    const fallbackRecord = { ...record, _id: new ObjectId(), storage: 'temporary_memory' };
     memoryFallback.unshift(fallbackRecord);
     if (memoryFallback.length > 100) memoryFallback.pop();
     return fallbackRecord;
@@ -147,7 +148,7 @@ async function getHistory(query = {}) {
         results = results.filter(item => {
             const itemLat = item.location?.lat;
             const itemLng = item.location?.lng;
-            return itemLat && itemLng &&
+            return Number.isFinite(itemLat) && Number.isFinite(itemLng) &&
                 Math.abs(itemLat - numLat) <= maxDistanceDeg &&
                 Math.abs(itemLng - numLng) <= maxDistanceDeg;
         });
@@ -159,9 +160,11 @@ async function getHistory(query = {}) {
  * Retrieves prediction by ObjectId
  */
 async function getPredictionById(id) {
+    if (!ObjectId.isValid(id)) return null;
     if (isConnected && predictionsCol) {
         try {
-            return await predictionsCol.findOne({ _id: new ObjectId(id) });
+            const record = await predictionsCol.findOne({ _id: new ObjectId(id) });
+            if (record) return record;
         } catch (err) {
             console.error('Error fetching prediction by ID:', err.message);
         }

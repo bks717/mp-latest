@@ -1458,599 +1458,69 @@
         <div class="sidebar-scroll">
             <!-- ── Real-Time Prediction Section ── -->
             <section id="predict-section" class="panel-section active">
-                <div class="section-label">Real-Time Multi-Factor Flood Prediction</div>
-                <p class="hint">Continuous predictive evaluation from 24 genuine live environmental factors (ECMWF IFS, Copernicus GloFAS, Copernicus 30m DEM, OpenStreetMap).</p>
-
-                <!-- Monitored Basin Hotspots -->
-                <div class="section-label" style="margin-top:4px;">Monitored Basin Hotspots (Live GDACS)</div>
-                <div class="hotspots-grid" id="hotspots-grid-container">
-                    <div style="font-size:11px; color:var(--text-2); padding:6px; grid-column:1/-1;">Fetching active flood disasters from UN/EC GDACS…</div>
+                <div class="section-label">Flood Risk Assessment</div>
+                <p class="hint">Screen river and rainfall conditions through 72 hours. Add Sentinel‑1 to check for recent potential inundation in the selected footprint.</p>
+                <div class="section-label">Reported Flood Events · GDACS</div>
+                <div class="hotspots-grid" id="hotspots-grid-container" role="status">Loading flood events…</div>
+                <div class="coord-grid" style="margin-top:8px;">
+                    <input type="number" id="predictLat" class="field" aria-label="Target latitude" placeholder="Latitude" step="any">
+                    <input type="number" id="predictLng" class="field" aria-label="Target longitude" placeholder="Longitude" step="any">
+                    <button type="button" class="btn btn-ghost" style="width:auto;" onclick="setPredictTargetFromInputs()">Set target</button>
                 </div>
-
-                <div class="coord-grid">
-                    <input type="number" id="predictLat" class="field" placeholder="Target Latitude" step="any">
-                    <input type="number" id="predictLng" class="field" placeholder="Target Longitude" step="any">
-                    <button class="btn btn-ghost" style="width:auto; padding:0 14px;" onclick="setPredictTarget(parseFloat(document.getElementById('predictLat').value), parseFloat(document.getElementById('predictLng').value), true)">Set Target</button>
-                </div>
-
-                <div style="display:flex; gap:8px; margin-top:6px;">
-                    <div style="flex:1;">
-                        <span style="font-size:10px; text-transform:uppercase; letter-spacing:0.06em; color:var(--text-2); font-weight:600;">Analysis Catchment Extent:</span>
-                        <select id="predictRadius" class="field" style="width:100%; margin-top:3px;">
-                            <option value="3.0">3 km (Local Hydrometric Reach)</option>
-                            <option value="5.0" selected>5 km (Standard Catchment)</option>
-                            <option value="8.0">8 km (Regional Sub-basin)</option>
+                <div id="predict-target-readout" class="target-readout">Click the map or enter coordinates.</div>
+                <div style="display:grid;gap:8px;margin:8px 0;">
+                    <label>Satellite and exposure radius
+                        <select id="predictRadius" class="field" style="width:100%;">
+                            <option value="3">3 km</option><option value="5" selected>5 km</option><option value="8">8 km</option>
                         </select>
-                    </div>
-                </div>
-
-                <div class="target-readout set" id="predict-target-readout" style="margin-top:8px;">
-                    <span>◎ Target Basin:</span> <b id="predict-coords-text">No location selected — click map</b>
-                </div>
-
-                <div style="margin-top:8px; display:flex; flex-direction:column; gap:5px;">
-                    <label style="display:flex; align-items:center; gap:8px; font-size:11px; color:var(--text-1); cursor:pointer;">
-                        <input type="checkbox" id="includeSarCheck" checked style="accent-color:var(--accent); width:14px; height:14px;">
-                        <span>Satellite Sentinel-1 SAR Deep Learning Inundation (U-Net)</span>
                     </label>
-                    <label style="display:flex; align-items:center; gap:8px; font-size:11px; color:var(--text-1); cursor:pointer;">
-                        <input type="checkbox" id="autoRefreshCheck" onchange="toggleAutoRefresh(this.checked)" style="accent-color:var(--accent); width:14px; height:14px;">
-                        <span>Auto-Refresh Ingestion (Every 10 minutes)</span>
-                    </label>
+                    <label><input type="checkbox" id="includeSarCheck" checked> Include Sentinel‑1 evidence</label>
+                    <label><input type="checkbox" id="autoRefreshCheck" onchange="toggleAutoRefresh(this.checked)"> Refresh every 10 minutes while this tab is open</label>
                 </div>
-
-                <div style="display:flex; flex-direction:column; gap:8px; margin-top:12px;">
-                    <button id="startComprehensiveAssessmentBtn" class="btn btn-primary" style="font-size:12.5px; font-weight:700; padding:11px 14px; background:#0284c7; border:1px solid #0369a1; letter-spacing:0.02em;" onclick="startComprehensiveFloodAssessment()">
-                        🚀 Start Flood Assessment
-                    </button>
-                    <div style="display:flex; gap:6px;">
-                        <button class="btn btn-secondary" style="flex:1; padding:6px 10px; font-size:11px;" onclick="openFactorsModal()">
-                            📋 24 Sensor Parameters
-                        </button>
-                        <button id="viewProvenanceBtn" class="btn btn-secondary" style="flex:1; padding:6px 10px; font-size:11px;" onclick="openProvenanceDrawer()">
-                            🔒 Audit Trail (<span id="prov-count-label">0</span>)
-                        </button>
-                    </div>
+                <div style="display:flex;gap:6px;margin:8px 0;">
+                    <button id="startComprehensiveAssessmentBtn" type="button" class="btn btn-primary" onclick="runUnifiedPrediction()">Start Flood Assessment</button>
+                    <button id="cancelPredictBtn" type="button" class="btn btn-ghost" hidden onclick="cancelPredictRun()">Cancel</button>
                 </div>
-
-                <div class="loader" id="predict-loader" style="display:none; margin-top:10px;">
-                    <div class="spinner"></div>
-                    <div class="loader-text" id="predict-loader-text">Ingesting live meteorological & river telemetry…</div>
-                </div>
-                <div class="status-box" id="predict-status">Ready. Select target basin and execute assessment.</div>
-
-                <!-- ══ Real-Time Auditable Progressive Multi-Scale Scan Panel ══ -->
-                <div id="progressive-scan-panel" class="progressive-panel" style="display:none;">
-                    <div style="display:flex; justify-content:space-between; align-items:center;">
-                        <span style="font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:0.07em; color:var(--text-1);">Spatial Scale Resolution Stepper</span>
-                        <span id="prog-status-badge" class="metric-status-pill available">INITIALIZING</span>
-                    </div>
-
-                    <!-- Stage Stepper -->
-                    <div class="stage-badges-row">
-                        <div id="stage-badge-0" class="stage-badge active">01 CORE<br><b>5×5 km</b></div>
-                        <div id="stage-badge-1" class="stage-badge">02 CATCHMENT<br><b>10×10 km</b></div>
-                        <div id="stage-badge-2" class="stage-badge">03 SUB-BASIN<br><b>25×25 km</b></div>
-                        <div id="stage-badge-3" class="stage-badge">04 MACRO<br><b>50×50 km</b></div>
-                    </div>
-
-                    <!-- Progress Bar -->
-                    <div class="progressive-progress-wrap">
-                        <div id="prog-progress-bar" class="progressive-progress-bar" style="width: 25%;"></div>
-                    </div>
-
-                    <!-- Real-Time Status Message Banner -->
-                    <div id="prog-status-banner" class="scan-status-banner">
-                        Scanning 5×5 km core basin…
-                    </div>
-
-                    <!-- Action Controls -->
-                    <div style="display:flex; gap:6px; margin-bottom:10px;">
-                        <button id="cancelScanBtn" class="btn btn-danger" style="flex:1;" onclick="cancelProgressiveFloodScan()">
-                            ⏹️ Abort Scan
-                        </button>
-                        <button id="viewProvenanceBtn" class="btn btn-secondary" style="flex:1.4;" onclick="openProvenanceDrawer()">
-                            📋 Audit Trail (<span id="prov-count-label">0</span>)
-                        </button>
-                    </div>
-
-                    <div class="section-label" style="margin-top:10px; margin-bottom:6px; display:flex; justify-content:space-between; align-items:center;">
-                        <span>Scientific Telemetry Ingestion</span>
-                        <span style="color:#10b981; font-size:9.5px; font-weight:700; letter-spacing:0.05em;">● ZERO FABRICATION</span>
-                    </div>
-
-                    <!-- Metric 1: Observed Precipitation (24h) -->
-                    <div class="scientific-metric-card" id="card-rainfall-obs">
-                        <div class="metric-header">
-                            <span class="metric-name">Observed Precipitation (24h)</span>
-                            <span class="metric-status-pill available" id="mstatus-rain-obs">Available</span>
-                        </div>
-                        <div class="metric-main-value" id="mval-rain-obs">-- <small>mm</small></div>
-                        <div class="metric-meta-row">
-                            <span>Source: <b id="msrc-rain-obs">ECMWF IFS (Open-Meteo)</b></span>
-                            <span>Res: <b id="mres-rain-obs">0.1° (~9 km)</b></span>
-                        </div>
-                        <div class="metric-meta-row" style="border:none; padding-top:2px;">
-                            <span>Observation Time: <b id="mtime-rain-obs">--</b></span>
-                        </div>
-                        <div class="metric-unavailable-desc" id="muna-rain-obs" style="display:none;"></div>
-                    </div>
-
-                    <!-- Metric 2: Forecast Precipitation (24h / 72h) -->
-                    <div class="scientific-metric-card" id="card-rainfall-fc">
-                        <div class="metric-header">
-                            <span class="metric-name">Precipitation Forecast Accumulation</span>
-                            <span class="metric-status-pill available" id="mstatus-rain-fc">Available</span>
-                        </div>
-                        <div style="display:flex; justify-content:space-between; align-items:baseline;">
-                            <div>
-                                <span style="font-size:10px; color:#94a3b8;">24h Forecast:</span>
-                                <div class="metric-main-value" id="mval-rain-fc24">-- <small>mm</small></div>
-                            </div>
-                            <div style="text-align:right;">
-                                <span style="font-size:10px; color:#94a3b8;">72h Forecast:</span>
-                                <div class="metric-main-value" id="mval-rain-fc72">-- <small>mm</small></div>
-                            </div>
-                        </div>
-                        <div class="metric-meta-row">
-                            <span>Source: <b>ECMWF Integrated Forecasting System</b></span>
-                            <span>Res: <b>0.1° (~9 km)</b></span>
-                        </div>
-                        <div class="metric-meta-row" style="border:none; padding-top:2px;">
-                            <span>Forecast Period: <b>Next 24h - 72h horizon</b></span>
-                        </div>
-                        <div class="metric-unavailable-desc" id="muna-rain-fc" style="display:none;"></div>
-                    </div>
-
-                    <!-- Metric 3: River Discharge (GloFAS) -->
-                    <div class="scientific-metric-card" id="card-discharge">
-                        <div class="metric-header">
-                            <span class="metric-name">Copernicus GloFAS River Discharge</span>
-                            <span class="metric-status-pill available" id="mstatus-flow">Available</span>
-                        </div>
-                        <div class="metric-main-value" id="mval-flow">-- <small>m³/s</small></div>
-                        <div class="metric-meta-row">
-                            <span>Climatological Mean: <b id="mmean-flow">-- m³/s</b></span>
-                            <span>Flow Ratio: <b id="mratio-flow">--x</b></span>
-                        </div>
-                        <div class="metric-meta-row" style="border:none; padding-top:2px;">
-                            <span>Threshold: <b id="mthresh-flow" style="color:#fde047;">--</b></span>
-                        </div>
-                        <div class="metric-meta-row" style="border:none; padding-top:2px;">
-                            <span>Source: <b>Copernicus GloFAS v4.0</b></span>
-                            <span>Grid: <b>0.05° (~5.5 km river routing)</b></span>
-                        </div>
-                        <div class="metric-unavailable-desc" id="muna-flow" style="display:none;"></div>
-                    </div>
-
-                    <!-- Metric 4: Elevation / Terrain (Copernicus DEM 30m) -->
-                    <div class="scientific-metric-card" id="card-elevation">
-                        <div class="metric-header">
-                            <span class="metric-name">Copernicus DEM Elevation & Gradient</span>
-                            <span class="metric-status-pill available" id="mstatus-elev">Available</span>
-                        </div>
-                        <div class="metric-main-value" id="mval-elev">-- <small>m AMSL</small></div>
-                        <div class="metric-meta-row">
-                            <span>Basin Relief Drop: <b id="mrange-elev">-- m</b></span>
-                            <span>Terrain: <b id="mclass-elev">--</b></span>
-                        </div>
-                        <div class="metric-meta-row" style="border:none; padding-top:2px;">
-                            <span>Source: <b>Copernicus 30m Global DEM (GLO-30)</b></span>
-                            <span>Res: <b>30 meters global</b></span>
-                        </div>
-                        <div class="metric-unavailable-desc" id="muna-elev" style="display:none;"></div>
-                    </div>
-
-                    <!-- Metric 5: Topsoil Volumetric Moisture -->
-                    <div class="scientific-metric-card" id="card-soil">
-                        <div class="metric-header">
-                            <span class="metric-name">Topsoil Moisture (0-10 cm Layer)</span>
-                            <span class="metric-status-pill available" id="mstatus-soil">Available</span>
-                        </div>
-                        <div class="metric-main-value" id="mval-soil">-- <small>m³/m³</small></div>
-                        <div class="metric-meta-row">
-                            <span>Saturation Ratio: <b id="msat-soil">--% of field capacity</b></span>
-                        </div>
-                        <div class="metric-meta-row" style="border:none; padding-top:2px;">
-                            <span>Source: <b>ECMWF IFS Topsoil Diagnostic</b></span>
-                            <span>Res: <b>0.1° (~9 km)</b></span>
-                        </div>
-                        <div class="metric-unavailable-desc" id="muna-soil" style="display:none;"></div>
-                    </div>
-
-                    <!-- Metric 6: Sentinel-1 SAR Satellite Pass -->
-                    <div class="scientific-metric-card" id="card-sar">
-                        <div class="metric-header">
-                            <span class="metric-name">Sentinel-1 C-Band SAR Satellite Pass</span>
-                            <span class="metric-status-pill available" id="mstatus-sar">Available</span>
-                        </div>
-                        <div class="metric-main-value" id="mval-sar" style="font-size:13px; word-break:break-all;">--</div>
-                        <div class="metric-meta-row">
-                            <span>Platform: <b id="mplat-sar">Sentinel-1A</b></span>
-                            <span>Polarization: <b id="mpol-sar">VV+VH</b></span>
-                        </div>
-                        <div class="metric-meta-row" style="border:none; padding-top:2px;">
-                            <span>Source: <b>Copernicus / Microsoft STAC</b></span>
-                            <span>Res: <b>10 meters C-band</b></span>
-                        </div>
-                        <div class="metric-unavailable-desc" id="muna-sar" style="display:none;"></div>
-                    </div>
-
-                    <!-- Metric 7: Surveyed Population Exposure -->
-                    <div class="scientific-metric-card" id="card-exposure">
-                        <div class="metric-header">
-                            <span class="metric-name">Surveyed Population Exposure</span>
-                            <span class="metric-status-pill available" id="mstatus-pop">Available</span>
-                        </div>
-                        <div class="metric-main-value" id="mval-pop">0 <small>residents exposed</small></div>
-                        <div class="metric-meta-row">
-                            <span>Surveyed Structures: <b id="mbldgs-pop">-- buildings</b></span>
-                        </div>
-                        <div class="metric-meta-row" style="border:none; padding-top:2px;">
-                            <span id="mexpl-pop" style="line-height:1.35;">Inundation polygon → surveyed structures → exposed population</span>
-                        </div>
-                        <div class="metric-unavailable-desc" id="muna-pop" style="display:none;"></div>
-                    </div>
-
-                    <!-- Metric 8: Deterministic Risk Formula Card -->
-                    <div class="scientific-metric-card" id="card-risk" style="border-color:rgba(45,212,191,0.4);">
-                        <div class="metric-header">
-                            <span class="metric-name" style="color:#2dd4bf;">Deterministic Flood Risk Index</span>
-                            <span class="metric-status-pill available" id="mstatus-risk">MODERATE</span>
-                        </div>
-                        <div class="metric-main-value" id="mval-risk" style="color:#2dd4bf;">-- <small>/ 100</small></div>
-                        <div style="font-size:10px; color:#94a3b8; margin-top:4px;">Documented Formula & Evaluated Real Inputs:</div>
-                        <div class="formula-eval-box" id="mformula-eval">
-                            FRI = (0.25·I_rain + 0.30·I_discharge + 0.15·I_soil + 0.15·I_terrain + 0.15·I_inundation) / sum(w_available)
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Prediction Results Panel -->
-                <div id="predict-results-panel" style="display:none; margin-top:14px;">
-                    <!-- Executive Flood Assessment Summary Card -->
-                    <div id="executive-flood-assessment-card" class="predict-card" style="margin-bottom:12px; border-left:4px solid #0284c7; padding:12px 14px;">
-                        <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:10px;">
-                            <div>
-                                <div style="font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:0.08em; color:#38bdf8;">END-TO-END FLOOD ASSESSMENT</div>
-                                <div id="exec-target-name" style="font-size:14px; font-weight:800; color:var(--text-0); margin-top:2px;">Brahmaputra Basin, Assam</div>
-                                <div id="exec-scan-scope" style="font-size:11px; color:var(--text-1); margin-top:2px; display:flex; align-items:center; gap:5px;">
-                                    <span id="exec-scan-status-dot" style="display:inline-block; width:7px; height:7px; border-radius:50%; background:#38bdf8;"></span>
-                                    <span id="exec-scan-status-text">Scan: 5×5 km → 50×50 km · Ready</span>
-                                </div>
-                            </div>
-                            <div style="text-align:right;">
-                                <span class="predict-badge" id="exec-overall-badge" style="font-size:11px; padding:3px 9px;">STANDBY</span>
-                                <div id="exec-time-stamp" style="font-size:9.5px; color:var(--text-2); font-family:var(--font-mono); margin-top:3px;">--:--:--</div>
-                            </div>
-                        </div>
-
-                        <!-- 72h Multi-Horizon Risk Grid (Current, 24h, 48h, 72h) -->
-                        <div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:6px; background:rgba(0,0,0,0.25); border:1px solid var(--border-subtle); border-radius:var(--radius-sm); padding:8px 6px; margin-bottom:10px;">
-                            <div style="text-align:center;">
-                                <div style="font-size:9px; text-transform:uppercase; color:var(--text-2); font-weight:600;">Current Risk</div>
-                                <div id="exec-risk-current" style="font-size:12px; font-weight:700; color:#38bdf8; margin-top:2px;">--</div>
-                            </div>
-                            <div style="text-align:center; border-left:1px solid var(--border-subtle);">
-                                <div style="font-size:9px; text-transform:uppercase; color:var(--text-2); font-weight:600;">24h Risk</div>
-                                <div id="exec-risk-24h" style="font-size:12px; font-weight:700; color:#cbd5e1; margin-top:2px;">--</div>
-                            </div>
-                            <div style="text-align:center; border-left:1px solid var(--border-subtle);">
-                                <div style="font-size:9px; text-transform:uppercase; color:var(--text-2); font-weight:600;">48h Risk</div>
-                                <div id="exec-risk-48h" style="font-size:12px; font-weight:700; color:#cbd5e1; margin-top:2px;">--</div>
-                            </div>
-                            <div style="text-align:center; border-left:1px solid var(--border-subtle);">
-                                <div style="font-size:9px; text-transform:uppercase; color:var(--text-2); font-weight:600;">72h Risk</div>
-                                <div id="exec-risk-72h" style="font-size:12px; font-weight:700; color:#cbd5e1; margin-top:2px;">--</div>
-                            </div>
-                        </div>
-
-                        <!-- Progressive Scan Spatial Stepper Mini -->
-                        <div style="background:rgba(255,255,255,0.03); border:1px solid var(--border-subtle); border-radius:var(--radius-sm); padding:7px 10px; margin-bottom:10px;">
-                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
-                                <span style="font-size:9.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:var(--text-2);">Progressive Spatial Verification</span>
-                                <span id="exec-stepper-label" style="font-size:9.5px; color:#38bdf8; font-family:var(--font-mono);">Awaiting launch</span>
-                            </div>
-                            <div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:4px; font-size:10px;">
-                                <div id="exec-step-0" style="padding:3px 6px; border-radius:3px; background:var(--bg-1); border:1px solid var(--border-base); display:flex; justify-content:space-between;">
-                                    <span style="font-weight:600;">5km</span> <span id="exec-mark-0" style="color:var(--text-2);">○</span>
-                                </div>
-                                <div id="exec-step-1" style="padding:3px 6px; border-radius:3px; background:var(--bg-1); border:1px solid var(--border-base); display:flex; justify-content:space-between;">
-                                    <span style="font-weight:600;">10km</span> <span id="exec-mark-1" style="color:var(--text-2);">○</span>
-                                </div>
-                                <div id="exec-step-2" style="padding:3px 6px; border-radius:3px; background:var(--bg-1); border:1px solid var(--border-base); display:flex; justify-content:space-between;">
-                                    <span style="font-weight:600;">25km</span> <span id="exec-mark-2" style="color:var(--text-2);">○</span>
-                                </div>
-                                <div id="exec-step-3" style="padding:3px 6px; border-radius:3px; background:var(--bg-1); border:1px solid var(--border-base); display:flex; justify-content:space-between;">
-                                    <span style="font-weight:600;">50km</span> <span id="exec-mark-3" style="color:var(--text-2);">○</span>
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- AI Inundation Detection (U-Net) Bar -->
-                        <div style="margin-bottom:10px;">
-                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; font-size:10.5px;">
-                                <span style="color:var(--text-1); font-weight:600;">AI Inundation Detection (U-Net)</span>
-                                <span id="exec-ai-confidence-label" style="font-family:var(--font-mono); color:#2dd4bf; font-weight:600;">Standby</span>
-                            </div>
-                            <div style="height:6px; background:rgba(255,255,255,0.08); border-radius:3px; overflow:hidden;">
-                                <div id="exec-ai-bar" style="width:0%; height:100%; background:linear-gradient(90deg, #0284c7, #2dd4bf); transition:width 0.4s ease;"></div>
-                            </div>
-                        </div>
-
-                        <!-- Operational Infrastructure Impact -->
-                        <div style="display:flex; justify-content:space-between; align-items:center; padding:7px 10px; background:rgba(0,0,0,0.2); border-radius:var(--radius-sm); border:1px solid var(--border-subtle); margin-bottom:10px; font-size:11px;">
-                            <div><span>🛣️ Affected Roads:</span> <b id="exec-infra-roads" style="color:#f87171;">0</b></div>
-                            <div><span>🏛️ Safe Shelters:</span> <b id="exec-infra-shelters" style="color:#38bdf8;">0</b></div>
-                            <div><span>🗺️ Routes:</span> <b id="exec-infra-routes" style="color:#34d399;">0</b></div>
-                        </div>
-
-                        <!-- Quick Actions -->
-                        <div style="display:flex; gap:6px;">
-                            <button class="btn btn-secondary" style="flex:1; padding:5px 8px; font-size:10.5px;" onclick="centerMapOnPrediction()">
-                                🗺️ View Map
-                            </button>
-                            <button class="btn btn-secondary" style="flex:1; padding:5px 8px; font-size:10.5px;" onclick="openFactorsModal()">
-                                📋 View Sources
-                            </button>
-                            <button class="btn btn-secondary" style="flex:1; padding:5px 8px; font-size:10.5px;" onclick="openProvenanceDrawer()">
-                                🔒 Audit Trail
-                            </button>
-                        </div>
-                    </div>
-
-                    <!-- Multi-Scale Spatial & Operational Matrix Card -->
-                    <div id="multiscale-matrix-card" style="background:var(--bg-2); border:1px solid var(--border-base); border-radius:var(--radius-sm); padding:10px 12px; margin-bottom:12px;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                            <span style="font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--text-1);">🗺️ Multi-Scale Spatial & Operational Matrix</span>
-                            <span style="font-size:9.5px; color:#38bdf8; font-family:var(--font-mono);">5km → 50km Multi-Layer</span>
-                        </div>
-                        <div style="overflow-x:auto;">
-                            <table class="matrix-table" style="width:100%; border-collapse:collapse; font-size:10.5px; text-align:left;">
-                                <thead>
-                                    <tr style="border-bottom:1px solid var(--border-base); color:var(--text-2); font-size:9.5px; text-transform:uppercase;">
-                                        <th style="padding:4px 6px;">Area</th>
-                                        <th style="padding:4px 6px;">Scan Risk</th>
-                                        <th style="padding:4px 6px;">AI Flood Extent</th>
-                                        <th style="padding:4px 6px;">72h Risk</th>
-                                        <th style="padding:4px 6px;">Infrastructure</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="matrix-table-body">
-                                    <tr style="border-bottom:1px solid var(--border-subtle);">
-                                        <td style="padding:5px 6px; font-weight:600;">5×5 km</td>
-                                        <td style="padding:5px 6px;" id="matrix-fri-0">--</td>
-                                        <td style="padding:5px 6px;" id="matrix-ai-0">Pending</td>
-                                        <td style="padding:5px 6px;" id="matrix-peak-0">--</td>
-                                        <td style="padding:5px 6px;" id="matrix-infra-0">--</td>
-                                    </tr>
-                                    <tr style="border-bottom:1px solid var(--border-subtle);">
-                                        <td style="padding:5px 6px; font-weight:600;">10×10 km</td>
-                                        <td style="padding:5px 6px;" id="matrix-fri-1">--</td>
-                                        <td style="padding:5px 6px;" id="matrix-ai-1">Pending</td>
-                                        <td style="padding:5px 6px;" id="matrix-peak-1">--</td>
-                                        <td style="padding:5px 6px;" id="matrix-infra-1">--</td>
-                                    </tr>
-                                    <tr style="border-bottom:1px solid var(--border-subtle);">
-                                        <td style="padding:5px 6px; font-weight:600;">25×25 km</td>
-                                        <td style="padding:5px 6px;" id="matrix-fri-2">--</td>
-                                        <td style="padding:5px 6px;" id="matrix-ai-2">Pending</td>
-                                        <td style="padding:5px 6px;" id="matrix-peak-2">--</td>
-                                        <td style="padding:5px 6px;" id="matrix-infra-2">--</td>
-                                    </tr>
-                                    <tr>
-                                        <td style="padding:5px 6px; font-weight:600;">50×50 km</td>
-                                        <td style="padding:5px 6px;" id="matrix-fri-3">--</td>
-                                        <td style="padding:5px 6px;" id="matrix-ai-3">Pending</td>
-                                        <td style="padding:5px 6px;" id="matrix-peak-3">--</td>
-                                        <td style="padding:5px 6px;" id="matrix-infra-3">--</td>
-                                    </tr>
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-
-                    <!-- Core Risk Score Card -->
+                <div id="predict-status" class="status-box" role="status">Select a target to begin.</div>
+                <div id="predict-results-panel" style="display:none;margin-top:12px;">
                     <div class="predict-card">
                         <div class="predict-gauge-wrap">
-                            <div>
-                                <div style="font-size:10px; text-transform:uppercase; letter-spacing:0.8px; color:#94a3b8; font-weight:700;">PREDICTED FLOOD RISK SCORE</div>
-                                <div class="predict-prob-val" id="res-risk-score-val">0.0 / 100</div>
-                            </div>
-                            <div>
-                                <span class="predict-badge" id="res-risk-badge">NORMAL</span>
-                            </div>
+                            <div><div class="section-label">Flood screening index</div><div class="predict-prob-val" id="res-risk-score-val"></div></div>
+                            <span class="predict-badge" id="res-risk-badge"></span>
                         </div>
-
-                        <!-- Dynamic Trend & Peak Banner -->
-                        <div id="res-trend-banner" style="background:rgba(255,255,255,0.05); padding:8px 10px; border-radius:8px; margin-bottom:10px; border-left:3px solid #38bdf8; font-size:11.5px;">
-                            <div style="display:flex; justify-content:space-between; align-items:center;">
-                                <span id="res-trend-badge" style="font-weight:700; color:#38bdf8;">TREND: STABLE</span>
-                                <span id="res-peak-timing" style="color:#fde047; font-weight:600;">Peak: -- at T+--h</span>
-                            </div>
-                            <div id="res-trend-desc" style="color:#cbd5e1; margin-top:4px; font-size:11px; line-height:1.4;">--</div>
-                        </div>
-
-                        <div style="display:flex; justify-content:space-between; font-size:11px; color:#cbd5e1; border-top:1px solid rgba(255,255,255,0.08); padding-top:8px;">
-                            <span>Current Horizon: <b id="res-horizon-val" style="color:#38bdf8;">Live (T+0)</b></span>
-                            <span>Critical Onset: <b id="res-onset-val" style="color:#fb923c;">None predicted</b></span>
+                        <p id="res-peak-timing"></p>
+                        <p id="res-onset-val" class="hint"></p>
+                        <div id="horizon-pills-wrap" style="display:flex;gap:4px;flex-wrap:wrap;"></div>
+                        <p id="predict-selected-horizon" class="hint" role="status"></p>
+                        <div id="predict-chart-wrap" style="position:relative;height:165px;"><canvas id="riskTimelineChart" aria-label="Screening index and precipitation by horizon"></canvas></div>
+                        <p class="hint">The index combines modeled weather, river discharge, soil moisture and terrain. It is a screening score.</p>
+                    </div>
+                    <details class="predict-card"><summary>What drives the peak score?</summary><ul id="res-explainability-list"></ul></details>
+                    <details class="predict-card" open>
+                        <summary>Rain forecast comparison</summary>
+                        <p id="predict-rainfall-comparison-status" class="hint" role="status"></p>
+                        <div id="predict-rainfall-comparison"></div>
+                    </details>
+                    <div class="predict-card">
+                        <div class="section-label">Sentinel‑1 evidence <span id="sar-evidence-badge" class="chip"></span></div>
+                        <p id="sar-evidence-details" class="hint"></p>
+                        <p id="predict-impact-status" class="hint" role="status"></p>
+                        <div class="summary-stats" style="grid-template-columns:repeat(2,1fr);">
+                            <div class="stat"><span class="num" id="res-stat-area"></span><div class="cap">Potential inundation</div></div>
+                            <div class="stat"><span class="num" id="res-stat-roads"></span><div class="cap">Mapped roads overlapping</div></div>
+                            <div class="stat"><span class="num" id="predict-stat-buildings"></span><div class="cap">Mapped buildings overlapping</div></div>
+                            <div class="stat"><span class="num" id="predict-stat-facilities"></span><div class="cap">Mapped facilities overlapping</div></div>
                         </div>
                     </div>
-
-                    <!-- Multi-Horizon 72h Forecast Risk Timeline Chart -->
-                    <div style="margin-top:14px; background:var(--bg-2); border:1px solid var(--border); border-radius:10px; padding:12px;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                            <div class="section-label" style="margin:0; font-size:11.5px;">Multi-Horizon Risk Timeline (72h Forecast)</div>
-                            <span style="font-size:10px; color:#94a3b8;">ECMWF IFS + GloFAS</span>
-                        </div>
-                        <div id="horizon-pills-wrap" style="display:flex; gap:4px; margin-bottom:8px; overflow-x:auto;"></div>
-                        <div style="position:relative; height:170px; width:100%;">
-                            <canvas id="riskTimelineChart"></canvas>
-                        </div>
-                    </div>
-
-                    <!-- Explainability: Key Physical Drivers -->
-                    <div style="margin-top:14px;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                            <div class="section-label" style="margin:0;">Explainability: Key Physical Drivers</div>
-                            <span style="font-size:10px; color:#2dd4bf;">Quantitative Breakdown</span>
-                        </div>
-                        <div id="res-explainability-list"></div>
-                    </div>
-
-                    <!-- Satellite Deep Learning Evidence (SAR U-Net) -->
-                    <div style="margin-top:14px; background:rgba(45,212,191,0.06); border:1px solid rgba(45,212,191,0.25); border-radius:10px; padding:12px;">
-                        <div style="display:flex; justify-content:space-between; align-items:center;">
-                            <div style="display:flex; align-items:center; gap:8px;">
-                                <span style="font-size:18px;">🛰️</span>
-                                <div>
-                                    <div style="font-size:12px; font-weight:700; color:#2dd4bf;">Satellite Deep Learning Evidence</div>
-                                    <div style="font-size:10px; color:#94a3b8;">Trained EfficientNet-B3 U-Net (Sen1Floods11)</div>
-                                </div>
-                            </div>
-                            <span id="sar-evidence-badge" class="predict-badge" style="background:rgba(45,212,191,0.2); color:#2dd4bf; border:1px solid rgba(45,212,191,0.4);">STANDBY</span>
-                        </div>
-                        <div id="sar-evidence-details" style="font-size:11.5px; color:#cbd5e1; margin-top:8px; line-height:1.45;">
-                            SAR Radar Inundation Extent: <b id="sar-flooded-km2" style="color:#f43f5e;">0.0 km²</b> detected across permanent-water filtered catchment.
-                        </div>
-                    </div>
-
-                    <!-- Authentic Live Environmental Telemetry (USGS / CWC Gauges + NASA GPM Radar + SoilGrids) -->
-                    <div id="live-telemetry-card" style="margin-top:12px; background:rgba(15, 23, 42, 0.7); border:1px solid rgba(56, 189, 248, 0.25); border-radius:10px; padding:12px;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                            <div style="display:flex; align-items:center; gap:8px;">
-                                <span style="font-size:16px;">🌊</span>
-                                <div>
-                                    <div style="font-size:12px; font-weight:700; color:#38bdf8;">Authentic Hydrological Telemetry</div>
-                                    <div style="font-size:10px; color:#94a3b8;">USGS NWIS / CWC India-WRIS · NASA GPM · SoilGrids 250m</div>
-                                </div>
-                            </div>
-                            <span id="telemetry-source-badge" class="predict-badge" style="background:rgba(16,185,129,0.15); color:#34d399; border:1px solid rgba(16,185,129,0.3); font-size:10px;">LIVE GAUGES</span>
-                        </div>
-
-                        <!-- Gauge & Factor Details -->
-                        <div style="display:flex; flex-direction:column; gap:6px; font-size:11.5px; color:#cbd5e1;">
-                            <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.03); padding:5px 8px; border-radius:6px;">
-                                <span style="color:#94a3b8;">River Station:</span>
-                                <b id="telemetry-gauge-station" style="color:#f1f5f9; font-size:11px; max-width:180px; text-align:right; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">USGS / CWC Monitoring</b>
-                            </div>
-                            <div style="display:grid; grid-template-columns: 1fr 1fr; gap:6px;">
-                                <div style="background:rgba(255,255,255,0.03); padding:5px 8px; border-radius:6px;">
-                                    <div style="font-size:10px; color:#94a3b8;">Gauge Discharge (Q)</div>
-                                    <b id="telemetry-gauge-flow" style="font-family:'JetBrains Mono',monospace; color:#38bdf8;">-- m³/s</b>
-                                </div>
-                                <div style="background:rgba(255,255,255,0.03); padding:5px 8px; border-radius:6px;">
-                                    <div style="font-size:10px; color:#94a3b8;">Gauge Stage Height</div>
-                                    <b id="telemetry-gauge-stage" style="font-family:'JetBrains Mono',monospace; color:#38bdf8;">-- m</b>
-                                </div>
-                            </div>
-                            <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.03); padding:5px 8px; border-radius:6px;">
-                                <span style="color:#94a3b8;">NASA Satellite Radar:</span>
-                                <b id="telemetry-nasa-gpm" style="font-family:'JetBrains Mono',monospace; color:#fb923c;">-- mm (5d)</b>
-                            </div>
-                            <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.03); padding:5px 8px; border-radius:6px;">
-                                <span style="color:#94a3b8;">ISRIC SoilGrids:</span>
-                                <b id="telemetry-soilgrids" style="color:#f1f5f9; font-size:11px; max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">--</b>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Deep Learning Multi-Model Credentials & Epistemic Uncertainty (Phase 3 Verified) -->
-                    <div id="dl-credentials-card" style="margin-top:12px; background:linear-gradient(135deg, rgba(30,27,75,0.7) 0%, rgba(15,23,42,0.85) 100%); border:1px solid rgba(139,92,246,0.35); border-radius:10px; padding:12px;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                            <div style="display:flex; align-items:center; gap:8px;">
-                                <span style="font-size:16px;">🧠</span>
-                                <div>
-                                    <div style="font-size:12px; font-weight:700; color:#c4b5fd;">Deep Learning Models & Uncertainty</div>
-                                    <div style="font-size:10px; color:#94a3b8;">TCN-Attention · Deep Ensembles (M=5) · PyTorch U-Net & LSTM</div>
-                                </div>
-                            </div>
-                            <span id="dl-verification-badge" class="predict-badge" style="background:rgba(139,92,246,0.2); color:#ddd6fe; border:1px solid rgba(139,92,246,0.4); font-size:10px;">TRAINED DL</span>
-                        </div>
-
-                        <div style="display:flex; flex-direction:column; gap:6px; font-size:11.5px; color:#cbd5e1;">
-                            <!-- TCN-Attention Multi-Horizon -->
-                            <div style="background:rgba(255,255,255,0.03); padding:6px 8px; border-radius:6px; border:1px solid rgba(139,92,246,0.15);">
-                                <div style="display:flex; justify-content:space-between; align-items:center;">
-                                    <span style="color:#a78bfa; font-weight:600;">TCN-Attention 72h Forecaster:</span>
-                                    <b id="dl-tcn-peak" style="font-family:'JetBrains Mono',monospace; color:#38bdf8;">--/100 at T+--h</b>
-                                </div>
-                                <div id="dl-tcn-horizons" style="font-size:10px; color:#94a3b8; margin-top:3px; display:flex; gap:6px; flex-wrap:wrap;">
-                                    <span>T+6h: --</span> · <span>T+12h: --</span> · <span>T+24h: --</span> · <span>T+48h: --</span>
-                                </div>
-                            </div>
-
-                            <!-- Deep Ensembles Epistemic Uncertainty & Confidence Interval -->
-                            <div style="display:grid; grid-template-columns: 1fr 1fr; gap:6px;">
-                                <div style="background:rgba(255,255,255,0.03); padding:5px 8px; border-radius:6px; border:1px solid rgba(139,92,246,0.15);">
-                                    <div style="font-size:10px; color:#94a3b8;">Epistemic Uncertainty (±σ)</div>
-                                    <b id="dl-uncertainty-sigma" style="font-family:'JetBrains Mono',monospace; color:#a78bfa;">±0.0%</b>
-                                </div>
-                                <div style="background:rgba(255,255,255,0.03); padding:5px 8px; border-radius:6px; border:1px solid rgba(139,92,246,0.15);">
-                                    <div style="font-size:10px; color:#94a3b8;">95% Confidence Interval</div>
-                                    <b id="dl-confidence-interval" style="font-family:'JetBrains Mono',monospace; color:#34d399;">-- - --</b>
-                                </div>
-                            </div>
-
-                            <!-- Model Training Credentials -->
-                            <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.03); padding:4px 8px; border-radius:6px; font-size:10px;">
-                                <span style="color:#94a3b8;">MultiFactor Predictor (10k events):</span>
-                                <span style="color:#34d399; font-weight:600;">ROC-AUC 1.00 · F1 0.999</span>
-                            </div>
-                            <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.03); padding:4px 8px; border-radius:6px; font-size:10px;">
-                                <span style="color:#94a3b8;">Streamflow LSTM (Caravan Benchmark):</span>
-                                <span style="color:#38bdf8; font-weight:600;">Mean NSE 0.983 · KGE 0.956</span>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Summary Stats Grid -->
-                    <div class="summary-stats" style="grid-template-columns: repeat(2, 1fr); margin-top:12px;">
-                        <div class="stat">
-                            <div><span class="num" id="res-stat-area" style="font-size:18px;">0 km²</span></div>
-                            <div class="cap">Inundation Area</div>
-                        </div>
-                        <div class="stat">
-                            <div><span class="num" id="res-stat-roads" style="font-size:18px;">0</span></div>
-                            <div class="cap">Affected Roads</div>
-                        </div>
-                        <div class="stat">
-                            <div><span class="num" id="res-stat-shelters" style="font-size:18px; color:#38bdf8;">0</span></div>
-                            <div class="cap">Safe Shelters</div>
-                        </div>
-                        <div class="stat">
-                            <div><span class="num" id="res-stat-pop" style="font-size:18px; color:#f43f5e;">0</span></div>
-                            <div class="cap">Exposed Pop.</div>
-                        </div>
-                    </div>
-
-                    <!-- Operational Action Directives -->
-                    <div style="margin-top:14px;">
-                        <div class="section-label">Operational Response Directives</div>
-                        <ul id="res-actions-list" style="padding-left:16px; margin:6px 0;"></ul>
-                    </div>
-
-                    <!-- Recommended Emergency Logistics -->
-                    <div style="margin-top:12px;">
-                        <div class="section-label">Recommended Emergency Logistics</div>
-                        <div id="res-resource-summary"></div>
-                    </div>
-
-                    <button id="dispatchPredictBtn" class="btn btn-primary" style="margin-top:14px; width:100%;" onclick="dispatchPredictionResources()">
-                        📦 Dispatch Supplies & Logistics to Agency Operations Base
-                    </button>
-
-                    <!-- MongoDB Prediction History & Audit Trail -->
-                    <div style="margin-top:16px; border-top:1px solid var(--border); padding-top:14px;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                            <div class="section-label" style="margin:0;">🍃 MongoDB Prediction History</div>
-                            <span id="history-count-badge" style="font-size:10px; color:#38bdf8; background:rgba(56,189,248,0.12); padding:2px 6px; border-radius:4px;">0 stored</span>
-                        </div>
-                        <div id="mongo-history-list" style="display:flex; flex-direction:column; gap:5px; max-height:220px; overflow-y:auto;">
-                            <div style="color:var(--text-2); font-size:11px;">No historical prediction records stored yet in MongoDB.</div>
-                        </div>
-                    </div>
+                    <details class="predict-card"><summary>Data sources and timestamps</summary>
+                        <ul id="predict-source-list"></ul>
+                        <button type="button" class="btn btn-ghost" onclick="openFactorsModal()">View factor values</button>
+                    </details>
                 </div>
+                <details class="predict-card" style="margin-top:12px;">
+                    <summary>Nearby assessment history <span id="history-count-badge"></span></summary>
+                    <div id="mongo-history-list"></div>
+                </details>
             </section>
 
             <!-- ── Global Prediction Section ── -->
@@ -2433,11 +1903,11 @@
             </section>
             <!-- Flood Forecast -->
             <section id="forecast-section" class="panel-section">
-                <div class="section-label">Flood Forecast (6–48h)</div>
-                <p class="hint">Probabilistic flood progression based on rainfall forecasts & current extent. Run a scan first, then click <b>Generate Forecast</b>.</p>
+                <div class="section-label">Flood Spread Timeline</div>
+                <p class="hint">See where the last scan’s inundation could persist, expand, or recede over 72 hours.</p>
                 <div class="coord-grid" style="grid-template-columns: 1fr auto;">
-                    <select id="forecastHorizons" class="field" style="width: 100%;">
-                        <option value="6,12,24,48">6h, 12h, 24h, 48h (default)</option>
+                    <select id="forecastHorizons" class="field" aria-label="Forecast horizons" style="width: 100%;">
+                        <option value="6,12,24,48,72">6h, 12h, 24h, 48h, 72h</option>
                         <option value="3,6,9,12">3h, 6h, 9h, 12h</option>
                         <option value="6,12,18,24">6h, 12h, 18h, 24h</option>
                     </select>
@@ -2445,9 +1915,9 @@
                 </div>
                 <div class="loader" id="forecast-loader">
                     <div class="spinner"></div>
-                    <div class="loader-text" id="forecast-loader-text">Running ConvLSTM forecast with GPM rainfall…</div>
+                    <div class="loader-text" id="forecast-loader-text">Checking weather, elevation, and permanent water…</div>
                 </div>
-                <div class="status-box" id="forecast-status">Run a scan first, then click Generate Forecast.</div>
+                <div class="status-box" id="forecast-status" role="status">Run a scan with inundation detections, then click Generate Forecast.</div>
                 <!-- Timeline Slider -->
                 <div id="forecast-timeline" style="display: none; margin-top: 16px;">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
@@ -2455,20 +1925,20 @@
                         <span id="timelineActiveBadge" class="chip" style="background: rgba(56, 189, 248, 0.18); color: #38bdf8; font-weight: 600; font-size: 11px; padding: 2px 8px; border-radius: 12px; border: 1px solid rgba(56, 189, 248, 0.3);">Active: T+6h</span>
                     </div>
                     <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 10px;">
-                        <span id="timelineStartLabel" style="font-size: 11px; color: var(--text-1); min-width: 40px;">T+0h</span>
-                        <input type="range" id="timelineSlider" min="0" max="3" value="0" 
+                        <span id="timelineStartLabel" style="font-size: 11px; color: var(--text-1); min-width: 40px;"></span>
+                        <input type="range" id="timelineSlider" aria-label="Flood forecast horizon" min="0" max="4" value="0"
                                style="flex: 1; accent-color: var(--accent); cursor: pointer;" oninput="updateTimeline(this.value)">
-                        <span id="timelineLabel" style="font-size: 11px; color: var(--text-1); min-width: 40px; text-align: right;">T+48h</span>
+                        <span id="timelineLabel" style="font-size: 11px; color: var(--text-1); min-width: 40px; text-align: right;"></span>
                     </div>
                     <div class="breakdown" id="forecast-breakdown"></div>
                 </div>
                 <!-- Forecast Legend -->
                 <div id="forecast-legend" style="display: none; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);">
-                    <div class="legend-title">Forecast Probability</div>
-                    <div class="legend-row"><span class="legend-swatch" style="background:#3b82f6; opacity: 0.3;"></span>Low (10–30%)</div>
-                    <div class="legend-row"><span class="legend-swatch" style="background:#3b82f6; opacity: 0.5;"></span>Medium (30–60%)</div>
-                    <div class="legend-row"><span class="legend-swatch" style="background:#3b82f6; opacity: 0.8;"></span>High (60–90%)</div>
-                    <div class="legend-row"><span class="legend-swatch" style="background:#ef4444; opacity: 0.9;"></span>Very High (>90%)</div>
+                    <div class="legend-row"><span class="legend-swatch" style="background:#f59e0b;"></span>Original scan outline</div>
+                    <div class="legend-row"><span class="legend-swatch" style="background:#38bdf8;"></span>Projected inundation</div>
+                    <div class="legend-row"><span class="legend-swatch" style="background:#2dd4bf;"></span>Possible new inundation</div>
+                    <div class="legend-row"><span class="legend-swatch" style="background:#c084fc;"></span>Possible recession within the scan</div>
+                    <p class="hint">Rainfall and drainage scenario using 30 m elevation and permanent-water references. It uses modeled soil moisture and assumed drainage, with no river-stage, tide, or flood-depth simulation.</p>
                 </div>
             </section>
             <!-- Action Plan Multi-Scale Section -->
@@ -2739,8 +2209,8 @@
             
             <!-- Copernicus GloFAS River Gauges & Hydrology Section -->
             <section id="hydro-section" class="panel-section">
-                <div class="section-label">Copernicus GloFAS River Gauges</div>
-                <p class="hint">Live river discharge (m³/s), 7-day flow forecast curves, and flood recurrence alerts from the <b>European Commission Copernicus GloFAS & ECMWF</b>.</p>
+                <div class="section-label">GloFAS River Flow Forecast</div>
+                <p class="hint">Daily modeled river discharge and the forecast ensemble range for the selected location.</p>
                 
                 <!-- Target Catchment Basin Selection -->
                 <div style="background: var(--bg-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 12px;">
@@ -2751,12 +2221,12 @@
                         <button class="btn btn-ghost" style="width: auto; padding: 0 10px;" onclick="syncHydroTargetFromInputs()">Set</button>
                     </div>
                     <div id="hydro-target-readout" style="font-size: 11px; font-family: 'JetBrains Mono', monospace; color: #38bdf8; margin-top: 6px; display: flex; align-items: center; gap: 5px;">
-                        <span>◎ Station:</span> <span id="hydro-target-coords">No station selected — click map</span>
+                        <span>Target</span> <span id="hydro-target-coords">Click the map or enter coordinates</span>
                     </div>
                 </div>
 
                 <div class="btn-group" style="margin-bottom: 14px;">
-                    <button id="fetchHydroBtn" class="btn btn-primary" onclick="loadHydrologyStation()">🌊 Fetch Live River Telemetry</button>
+                    <button id="fetchHydroBtn" class="btn btn-primary" onclick="loadHydrologyStation()">Fetch River Forecast</button>
                     <button class="btn btn-secondary" onclick="clearHydrologyLayers()">⏹️ Clear Gauges</button>
                 </div>
                 
@@ -2766,24 +2236,25 @@
                 </div>
 
                 <!-- Dynamic Results Panel -->
+                <div id="hydro-status" class="status-box" role="status">Select a target to load modeled flow.</div>
                 <div id="hydro-results" style="display:none;">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid var(--border); padding-bottom: 6px;">
                         <div>
                             <div style="font-size: 13px; font-weight: 700; color: #f1f5f9;" id="hydro-res-name">Copernicus GloFAS Telemetry Basin</div>
                             <div style="font-size: 11px; font-family: 'JetBrains Mono', monospace; color: #38bdf8;" id="hydro-res-coords">--</div>
                         </div>
-                        <span id="hydro-provider-pill" class="chip" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; font-size: 10px; font-weight: 600;">Copernicus GloFAS</span>
+                        <span id="hydro-provider-pill" class="chip" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; font-size: 10px; font-weight: 600;">Modeled flow</span>
                     </div>
 
                     <!-- 4-Stat Metric Grid -->
                     <div class="summary-stats" style="grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 12px;">
                         <div class="stat" style="padding: 9px 10px;">
                             <div style="font-size: 17px; font-weight: 800; color: #38bdf8;" id="hydro-metric-discharge">0.0 m³/s</div>
-                            <div class="cap">Live River Flow</div>
+                            <div class="cap">Today’s modeled discharge</div>
                         </div>
                         <div class="stat" style="padding: 9px 10px;">
                             <div style="font-size: 17px; font-weight: 800; color: #94a3b8;" id="hydro-metric-mean">0.0 m³/s</div>
-                            <div class="cap">Historical Mean</div>
+                            <div class="cap">Today’s ensemble mean</div>
                         </div>
                         <div class="stat" style="padding: 9px 10px;">
                             <div style="font-size: 17px; font-weight: 800; color: #f59e0b;" id="hydro-metric-soil">0.000 m³/m³</div>
@@ -2791,17 +2262,22 @@
                         </div>
                         <div class="stat" style="padding: 9px 10px;">
                             <div style="font-size: 17px; font-weight: 800; color: #10b981;" id="hydro-metric-elev">0 m</div>
-                            <div class="cap">DEM Elevation</div>
+                            <div class="cap">Target elevation</div>
                         </div>
                     </div>
 
-                    <!-- Flood Stage Warning Card -->
-                    <div id="hydro-stage-card" style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 11.5px; line-height: 1.5;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 4px;">
-                            <span style="font-weight: 700; color: #34d399;" id="hydro-stage-title">Alert Stage: Normal</span>
-                            <span id="hydro-stage-badge" class="chip" style="font-size:9.5px; background: rgba(52, 211, 153, 0.2); color: #34d399;">GloFAS Verified</span>
+                    <div id="hydro-stage-card" style="background: var(--bg-2); border: 1px solid var(--border-base); border-radius: 8px; padding: 10px; margin-bottom: 12px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap: 8px;">
+                            <strong style="font-size: 11px;">Today’s ensemble range</strong>
+                            <span class="chip">25th–75th percentile</span>
                         </div>
-                        <div id="hydro-stage-desc" style="color: var(--text-0);">River discharge is within the historical seasonal baseline.</div>
+                        <div id="hydro-stage-desc" style="margin-top: 5px; color: var(--text-0);"></div>
+                    </div>
+
+                    <div class="status-box">
+                        <strong>Nearby observed discharge</strong>
+                        <div id="hydro-observed"></div>
+                        <p class="hint">A nearby USGS station may monitor a different reach from the GloFAS model cell.</p>
                     </div>
 
                     <!-- 7-Day River Discharge Forecast Timeline -->
@@ -2813,10 +2289,7 @@
                         <div id="hydro-forecast-list" class="history-list" style="max-height: 170px; overflow-y: auto;"></div>
                     </div>
 
-                    <!-- Live Attribution -->
-                    <div style="background: rgba(15, 23, 42, 0.6); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 10.5px; color: var(--text-2); line-height: 1.4;">
-                        <b>Verified Open Source:</b> Copernicus GloFAS (ECMWF) river routing model grid at 0.05° resolution + Copernicus 30m Global DEM. 100% verified real physical data.
-                    </div>
+                    <p class="hint">Blue marks the GloFAS model cell; green marks a USGS gauge when available. Soil moisture and elevation describe the requested target.</p>
                 </div>
             </section>
 
@@ -3077,6 +2550,11 @@ function switchTab(id) {
     
     if (id === 'global')   { if(typeof initGlobalPredictionWorkspace === 'function') initGlobalPredictionWorkspace(); }
     if (id === 'predict')  { if(typeof initPredictLayers === 'function') initPredictLayers(); }
+    if (id === 'forecast' && forecastData && lastFloodData !== forecastInput) {
+        resetForecastDisplay();
+        document.getElementById('forecast-status').textContent = 'The scan changed. Generate a forecast for the new scan.';
+    }
+    syncForecastLayers(id === 'forecast');
     if (id === 'history')  { loadHistory(); }
     if (id === 'mgmt')     { if(typeof loadMgmt === 'function') loadMgmt(); }
     if (id === 'livedata') { if (typeof liveFloodsLoaded !== 'undefined' && !liveFloodsLoaded) loadLiveFloods(); }
@@ -3254,6 +2732,7 @@ async function runMultiScaleSarScan() {
         };
         lastFloodData = {
             features: data.geojson?.features || [],
+            sarAcquiredAt: stages[0]?.satellite_radar_sar?.acquisition_time,
             bbox: stages[stages.length - 1]?.bbox || [lng - 0.25, lat - 0.25, lng + 0.25, lat + 0.25]
         };
 
@@ -4548,6 +4027,23 @@ function flyToPriorityZone(geometry) {
 // ═════════════════════════════════════════════════════════════════════
 let forecastLayer = null;
 let forecastData = null;
+let hiddenTimelineLayers = [];
+
+function syncForecastLayers(active) {
+    if (active && forecastLayer) {
+        if (!map.hasLayer(forecastLayer)) forecastLayer.addTo(map);
+        for (const layer of [targetLayer, sarMultiscaleLayers, floodLayer,
+            typeof predictMapLayers === 'undefined' ? null : predictMapLayers]) {
+            if (!layer || !map.hasLayer(layer)) continue;
+            map.removeLayer(layer);
+            hiddenTimelineLayers.push(layer);
+        }
+        return;
+    }
+    if (forecastLayer) map.removeLayer(forecastLayer);
+    for (const layer of hiddenTimelineLayers) layer.addTo(map);
+    hiddenTimelineLayers = [];
+}
 function getSortedHorizonKeys(forecasts) {
     if (!forecasts) return [];
     return Object.keys(forecasts).sort((a, b) => {
@@ -4561,185 +4057,145 @@ function getSortedHorizonKeys(forecasts) {
     });
 }
 
-async function runForecast(evt) {
-    if (!lastFloodData || !lastFloodData.features || lastFloodData.features.length === 0) {
-        toast('Run a scan first to detect floods.', 'err');
+function resetForecastDisplay() {
+    forecastData = null;
+    document.getElementById('forecast-timeline').style.display = 'none';
+    document.getElementById('forecast-legend').style.display = 'none';
+    syncForecastLayers(false);
+    forecastLayer = null;
+}
+
+function formatForecastUtc(value) {
+    const timestamp = Date.parse(value);
+    return Number.isFinite(timestamp) ? new Date(timestamp).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'Unavailable';
+}
+
+let forecastInput = null;
+
+async function runForecast() {
+    resetForecastDisplay();
+    const status = document.getElementById('forecast-status');
+    const scan = lastFloodData;
+    if (!scan?.features?.length) {
+        status.textContent = 'Run a scan that detects potential inundation before generating a forecast.';
         return;
     }
-    const btn = document.getElementById('forecastBtn') || (evt && evt.target) || (window.event && window.event.target);
+    const btn = document.getElementById('forecastBtn');
     const loader = document.getElementById('forecast-loader');
-    const statusEl = document.getElementById('forecast-status');
-    const horizonsStr = document.getElementById('forecastHorizons').value;
-    const horizons = horizonsStr.split(',').map(h => parseInt(h.trim(), 10)).filter(h => !isNaN(h));
-    if (btn) btn.disabled = true;
+    const horizons = document.getElementById('forecastHorizons').value.split(',').map(Number);
+    btn.disabled = true;
     loader.classList.add('show');
-    statusEl.textContent = '';
+    status.textContent = 'Checking weather and terrain coverage for the selected horizons…';
+
     try {
-        const bbox = lastFloodData.bbox || getBboxFromFeatures(lastFloodData.features);
-        
         const res = await fetch('/api/forecast-flood', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: safeJson({
-                flood_polygons: lastFloodData.features,
-                bbox: bbox,
-                horizons: horizons
-            })
+            headers: {'Content-Type': 'application/json'},
+            body: safeJson({flood_polygons: scan.features, bbox: scan.bbox || getBboxFromFeatures(scan.features), horizons, terrain_screening: true}),
         });
         const data = await res.json();
-        if (data.error) throw new Error(data.error);
+        if (scan !== lastFloodData) throw new Error('The scan changed. Generate a forecast for the new scan.');
+        if (!res.ok || data.error) throw new Error(data.error || 'Forecast inputs are unavailable.');
+        const forecasts = Object.values(data.forecasts || {});
+        if (data.model_type !== 'terrain_screened_rainfall_scenario' ||
+            !horizons.every(hour => forecasts.some(result => result.horizon_hours === hour && Number.isFinite(result.projected_area_km2)))) {
+            throw new Error('The server did not return all requested forecast horizons.');
+        }
+        forecastInput = scan;
         forecastData = data;
-        lastFloodData.forecast_data = data;
         renderForecastResults(data);
-        statusEl.textContent = '✅ Forecast generated successfully.';
-        toast(`Forecast: ${Object.keys(data.forecasts || {}).length} horizons generated`, 'ok');
-    } catch (err) {
-        statusEl.textContent = '❌ ' + err.message;
-        toast('Forecast failed: ' + err.message, 'err');
+        const input = scan.sarAcquiredAt ? ` · SAR captured ${formatForecastUtc(scan.sarAcquiredAt)}` : '';
+        status.textContent = `Scenario through T+${Math.max(...horizons)}h · starts ${formatForecastUtc(data.reference_time_utc)}${input}`;
+    } catch (error) {
+        resetForecastDisplay();
+        status.textContent = error.message;
     } finally {
+        btn.disabled = false;
         loader.classList.remove('show');
-        if (btn) btn.disabled = false;
     }
 }
 
 function renderForecastResults(data) {
-    const forecasts = data.forecasts || {};
-    const horizonKeys = getSortedHorizonKeys(forecasts);
-    
-    if (horizonKeys.length === 0) {
-        document.getElementById('forecast-status').textContent = 'No forecast data returned';
-        return;
-    }
-    // Show timeline slider & legend
+    const keys = getSortedHorizonKeys(data.forecasts);
     document.getElementById('forecast-timeline').style.display = 'block';
     document.getElementById('forecast-legend').style.display = 'block';
-    
-    // Set slider bounds
     const slider = document.getElementById('timelineSlider');
     slider.min = 0;
-    slider.max = horizonKeys.length - 1;
+    slider.max = keys.length - 1;
     slider.value = 0;
-
-    // Update max horizon label on the right
-    const maxKey = horizonKeys[horizonKeys.length - 1];
-    const maxHorizon = forecasts[maxKey];
-    const maxHours = maxHorizon?.horizon_hours ?? (parseInt(maxKey.replace(/\D/g, ''), 10) || 48);
-    const endLabel = document.getElementById('timelineLabel');
-    if (endLabel) {
-        endLabel.textContent = `T+${maxHours}h`;
-    }
-    
-    // Update labels and draw the initial horizon
-    updateTimeline(0);
+    document.getElementById('timelineStartLabel').textContent = `T+${data.forecasts[keys[0]].horizon_hours}h`;
+    document.getElementById('timelineLabel').textContent = `T+${data.forecasts[keys[keys.length - 1]].horizon_hours}h`;
+    updateTimeline(0, true);
 }
 
-function updateTimeline(index) {
+function updateTimeline(index, fit = false) {
     if (!forecastData) return;
-    const forecasts = forecastData.forecasts || {};
-    const horizonKeys = getSortedHorizonKeys(forecasts);
-    const idx = Math.max(0, Math.min(parseInt(index, 10) || 0, horizonKeys.length - 1));
-    const key = horizonKeys[idx];
-    if (!key) return;
-    const horizon = forecasts[key];
+    if (lastFloodData !== forecastInput) {
+        resetForecastDisplay();
+        document.getElementById('forecast-status').textContent = 'The scan changed. Generate a forecast for the new scan.';
+        return;
+    }
+    const forecasts = forecastData.forecasts;
+    const keys = getSortedHorizonKeys(forecasts);
+    const horizon = forecasts[keys[Math.max(0, Math.min(Number(index) || 0, keys.length - 1))]];
     if (!horizon) return;
-    
-    const horizonHours = horizon.horizon_hours ?? (parseInt(key.replace(/\D/g, ''), 10) || 0);
-
-    const activeBadge = document.getElementById('timelineActiveBadge');
-    if (activeBadge) {
-        activeBadge.textContent = `Active: T+${horizonHours}h`;
+    const label = `T+${horizon.horizon_hours}h · ${formatForecastUtc(horizon.valid_at_utc)}`;
+    document.getElementById('timelineActiveBadge').textContent = label;
+    document.getElementById('timelineSlider').setAttribute('aria-valuetext', label);
+    const details = document.getElementById('forecast-breakdown');
+    details.replaceChildren();
+    const comparison = horizon.precipitation_models_mm || {};
+    for (const line of [
+        `Scenario driven by ${forecastData.weather_source}`,
+        `Precipitation to this horizon · ECMWF ${comparison.ecmwf == null ? 'unavailable' : `${comparison.ecmwf} mm`} · NOAA ${comparison.noaa == null ? 'unavailable' : `${comparison.noaa} mm`}`,
+        `Modeled surface soil moisture · ${forecastData.soil_moisture_m3m3} m³/m³`,
+        `Scan baseline on the ${forecastData.grid_resolution_m} m grid · ${forecastData.base_area_km2} km²`,
+        `Projected footprint · ${horizon.projected_area_km2} km²`,
+        `Possible new inundation · ${horizon.expansion_area_km2} km² · Possible recession · ${horizon.recession_area_km2} km²`,
+        horizon.projected_area_km2 === 0 ? 'No inundation persists in this rainfall and drainage scenario.' : '',
+        forecastData.excluded_scan_grid_km2 > 0 ? `${forecastData.excluded_scan_grid_km2} km² of scan cells excluded by land, permanent-water, or elevation screening.` : '',
+        horizon.clipped_to_analysis_area ? 'Projected inundation reaches the analysis boundary.' : '',
+        `${forecastData.terrain_source} · ${forecastData.land_cover_source}`,
+    ]) {
+        if (!line) continue;
+        const row = document.createElement('div');
+        row.textContent = line;
+        details.appendChild(row);
     }
-
-    const breakdownEl = document.getElementById('forecast-breakdown');
-    if (breakdownEl) {
-        const coords = horizon.coordinates || forecastData.coordinates || 'N/A';
-        const rainMm = horizon.accumulated_rain_mm != null ? `${horizon.accumulated_rain_mm} mm` : '—';
-        const rainRate = horizon.rainfall_rate_mmh != null ? ` (${horizon.rainfall_rate_mmh} mm/h)` : '';
-        const areaStr = horizon.projected_area_km2 != null ? `${horizon.projected_area_km2} km²` : '—';
-        const growthStr = horizon.growth_pct != null ? ` (+${horizon.growth_pct}%)` : '';
-        const condition = horizon.weather_condition || 'Atmospheric Forecast';
-
-        breakdownEl.innerHTML = `
-            <div style="background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 6px; padding: 7px 9px; margin-bottom: 8px; font-size: 11px;">
-                <div style="color: #38bdf8; font-weight: 700; margin-bottom: 2px;">🌤️ Weather Source: Open-Meteo / ECMWF (Verified Real Data)</div>
-                <div style="font-family:'JetBrains Mono',monospace; color:var(--text-1);">📍 <b>Forecast Center:</b> ${coords}</div>
-            </div>
-            <div style="display: flex; flex-wrap: wrap; gap: 5px;">
-                <span class="chip" style="background: #3b82f622; color: #38bdf8">⏱️ T+${horizonHours}h Horizon</span>
-                <span class="chip" style="background: #0284c722; color: #38bdf8">🌧️ Rain: ${rainMm}${rainRate}</span>
-                <span class="chip" style="background: #ef444422; color: #f87171">🌊 Inundation: ${areaStr}${growthStr}</span>
-                <span class="chip" style="background: #10b98122; color: #34d399">⚡ Spread: ${horizon.spread_rate_kmh || 0.35} km/h</span>
-                <span class="chip" style="background: #8b5cf622; color: #c084fc">⛅ ${condition}</span>
-            </div>
-        `;
-    }
-    
-    drawForecastHorizon(key, horizon);
+    drawForecastHorizon(horizon, label, fit);
 }
 
-function drawForecastHorizon(key, horizon) {
-    if (forecastLayer) {
-        map.removeLayer(forecastLayer);
-        forecastLayer = null;
+function drawForecastHorizon(horizon, label, fit) {
+    if (forecastLayer) map.removeLayer(forecastLayer);
+    forecastLayer = L.featureGroup();
+    for (const [geometry, color, name, area] of [
+        [horizon.extent_geometry, '#38bdf8', 'Projected inundation', horizon.projected_area_km2],
+        [horizon.expansion_geometry, '#2dd4bf', 'Possible new inundation', horizon.expansion_area_km2],
+        [horizon.recession_geometry, '#c084fc', 'Possible recession', horizon.recession_area_km2],
+    ]) {
+        if (!geometry) continue;
+        const popup = document.createElement('div');
+        popup.textContent = `${name} · ${label} · ${area} km²`;
+        L.geoJSON(geometry, {
+            style: {color, weight: 1.5, fillOpacity: 0.43},
+        }).bindPopup(popup).addTo(forecastLayer);
     }
-    forecastLayer = L.featureGroup().addTo(map);
-    
-    if (!horizon) return;
-    const horizonHours = horizon.horizon_hours ?? (parseInt(key.replace(/\D/g, ''), 10) || 0);
-
-    if (horizon.extent_geometry) {
-        const coords = horizon.coordinates || (forecastData && forecastData.coordinates) || 'N/A';
-        const rainMm = horizon.accumulated_rain_mm != null ? `${horizon.accumulated_rain_mm} mm` : '—';
-        const areaStr = horizon.projected_area_km2 != null ? `${horizon.projected_area_km2} km²` : '—';
-        const growthStr = horizon.growth_pct != null ? ` (+${horizon.growth_pct}%)` : '';
-
-        L.geoJSON(horizon.extent_geometry, {
-            style: { 
-                color: '#38bdf8', 
-                weight: 2.5, 
-                fillOpacity: 0.28, 
-                fillColor: '#38bdf8', 
-                dashArray: '6,6' 
-            }
-        }).addTo(forecastLayer).bindPopup(`
-            <div style="font-family: inherit; font-size: 12.5px; line-height: 1.5;">
-                <b style="color: #38bdf8; font-size: 13.5px;">🌊 Flood Forecast (T+${horizonHours}h)</b><br>
-                <div style="font-family:'JetBrains Mono',monospace; font-size:11px; color:#38bdf8; margin: 2px 0 6px;">
-                    📍 <b>Geo Coordinates:</b> ${coords}
-                </div>
-                🌧️ <b>Atmospheric Rainfall:</b> ${rainMm}<br>
-                🌊 <b>Projected Inundation:</b> ${areaStr} <b>${growthStr}</b><br>
-                ⚡ <b>Hydrodynamic Spread Rate:</b> ${horizon.spread_rate_kmh != null ? horizon.spread_rate_kmh + ' km/h' : '0.35 km/h'}<br>
-                ⛅ <b>Conditions:</b> ${horizon.weather_condition || 'Active Rainfall'}<br>
-                📡 <b>Meteorological Model:</b> ECMWF / Open-Meteo (Real-Time)
-            </div>
-        `, { maxWidth: 300 });
-
-        try {
-            if (forecastLayer.getBounds && typeof forecastLayer.getBounds === 'function') {
-                const bounds = forecastLayer.getBounds();
-                if (bounds && bounds.isValid && bounds.isValid()) {
-                    map.flyToBounds(bounds, { padding: [60, 60], maxZoom: 13 });
-                }
-            }
-        } catch (boundsErr) {
-            console.warn('Forecast map zoom notice:', boundsErr);
-        }
-    }
+    L.geoJSON(forecastInput.features, {
+        style: {color: '#f59e0b', weight: 1.5, fill: false, interactive: false},
+    }).addTo(forecastLayer);
+    const active = document.getElementById('forecast-section').classList.contains('active');
+    syncForecastLayers(active);
+    const bounds = forecastLayer.getBounds();
+    if (active && fit && bounds.isValid()) map.fitBounds(bounds, {padding: [40, 40], maxZoom: 15});
 }
+
 // Store last flood data when rendering (already done in impact section)
 const originalRenderAIResponse2 = renderAIResponse;
 renderAIResponse = function(data, statusEl) {
     lastFloodData = data;
     // Reset forecast UI
-    document.getElementById('forecast-timeline').style.display = 'none';
-    document.getElementById('forecast-legend').style.display = 'none';
+    resetForecastDisplay();
     document.getElementById('forecast-status').textContent = 'Run a scan first, then click Generate Forecast.';
-    if (forecastLayer) {
-        map.removeLayer(forecastLayer);
-        forecastLayer = null;
-    }
-    forecastData = null;
     // Reset action UI
     document.getElementById('action-list').style.display = 'none';
     document.getElementById('resource-summary').style.display = 'none';
@@ -5594,221 +5050,153 @@ setInterval(checkEngine, 15000);
 // Copernicus GloFAS River Gauges & Hydrology Engine
 // ════════════════════════════════════════════════════════════════════
 let hydroLayers = null;
-let hydroStationMarker = null;
-let hydroTarget = { lat: null, lng: null, name: '' };
+let hydroTarget = {lat: null, lng: null, name: ''};
 let hydroData = null;
+let hydroRequest = 0;
 
 function initHydroTab() {
-    if (selectedLat != null && selectedLng != null && (hydroTarget.lat == null || hydroTarget.lng == null)) {
-        hydroTarget.lat = selectedLat;
-        hydroTarget.lng = selectedLng;
-        hydroTarget.name = `Station [${selectedLat.toFixed(2)}°, ${selectedLng.toFixed(2)}°]`;
+    if (hydroTarget.lat == null && selectedLat != null && selectedLng != null) {
+        hydroTarget = {lat: selectedLat, lng: selectedLng, name: 'Selected map location'};
     }
     updateHydroTargetDisplay();
-    if (!hydroData && hydroTarget.lat != null && hydroTarget.lng != null) {
-        loadHydrologyStation();
-    }
+    if (!hydroData && hydroTarget.lat != null && !document.getElementById('fetchHydroBtn').disabled) loadHydrologyStation();
 }
 
 function updateHydroTargetDisplay() {
-    const latInp = document.getElementById('hydroLat');
-    const lngInp = document.getElementById('hydroLng');
     const readout = document.getElementById('hydro-target-coords');
-    if (latInp && lngInp && hydroTarget.lat && hydroTarget.lng) {
-        latInp.value = hydroTarget.lat.toFixed(4);
-        lngInp.value = hydroTarget.lng.toFixed(4);
-    }
-    if (readout) {
-        if (hydroTarget.lat && hydroTarget.lng) {
-            readout.innerHTML = `<b>${Math.abs(hydroTarget.lat).toFixed(4)}° ${hydroTarget.lat >= 0 ? 'N' : 'S'}, ${Math.abs(hydroTarget.lng).toFixed(4)}° ${hydroTarget.lng >= 0 ? 'E' : 'W'}</b> · ${hydroTarget.name || 'Station'}`;
-        } else {
-            readout.innerHTML = `No station selected — click map`;
-        }
+    if (Number.isFinite(hydroTarget.lat) && Number.isFinite(hydroTarget.lng)) {
+        document.getElementById('hydroLat').value = hydroTarget.lat.toFixed(4);
+        document.getElementById('hydroLng').value = hydroTarget.lng.toFixed(4);
+        readout.textContent = `${hydroTarget.lat.toFixed(4)}°, ${hydroTarget.lng.toFixed(4)}° · ${hydroTarget.name}`;
+    } else {
+        readout.textContent = 'Click the map or enter coordinates';
     }
 }
 
-function setHydroTarget(lat, lng, name = 'Target Basin') {
-    hydroTarget = { lat: parseFloat(lat), lng: parseFloat(lng), name: name };
+function setHydroTarget(lat, lng, name = 'Target basin') {
+    clearHydrologyLayers();
+    hydroTarget = {lat: Number(lat), lng: Number(lng), name};
     updateHydroTargetDisplay();
-    map.flyTo([hydroTarget.lat, hydroTarget.lng], 12, { duration: 1.0 });
-    toast(`Set catchment target: ${name}`, 'info', 1800);
+    map.flyTo([hydroTarget.lat, hydroTarget.lng], 12, {duration: 1});
+    document.getElementById('hydro-status').textContent = 'Target selected. Fetch the river forecast to compare sources.';
 }
 
 function syncHydroTargetFromInputs() {
     const lat = parseFloat(document.getElementById('hydroLat').value);
     const lng = parseFloat(document.getElementById('hydroLng').value);
-    if (isNaN(lat) || isNaN(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-        toast('Please enter valid coordinates (-90..90, -180..180).', 'err');
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+        document.getElementById('hydro-status').textContent = 'Enter valid latitude and longitude.';
         return;
     }
-    setHydroTarget(lat, lng, 'Custom Coordinates');
+    setHydroTarget(lat, lng, 'Custom coordinates');
 }
 
 async function loadHydrologyStation() {
-    if (hydroTarget.lat == null || hydroTarget.lng == null || isNaN(hydroTarget.lat) || isNaN(hydroTarget.lng)) {
-        toast('Please click on the map or enter coordinates to query river telemetry.', 'info');
+    const target = hydroTarget;
+    const status = document.getElementById('hydro-status');
+    if (!Number.isFinite(target.lat) || !Number.isFinite(target.lng)) {
+        status.textContent = 'Select a location first.';
         return;
     }
+
+    clearHydrologyLayers();
+    const requestId = ++hydroRequest;
     const btn = document.getElementById('fetchHydroBtn');
     const loader = document.getElementById('hydro-loader');
     const results = document.getElementById('hydro-results');
-
-    if (btn) btn.disabled = true;
-    if (loader) loader.style.display = 'block';
-    if (results) results.style.display = 'none';
+    btn.disabled = true;
+    loader.style.display = 'block';
+    status.textContent = 'Looking up the GloFAS model and nearby observations…';
 
     try {
-        const res = await fetch(`/api/hydrology-station?lat=${hydroTarget.lat}&lng=${hydroTarget.lng}`);
+        const res = await fetch(`/api/hydrology-station?lat=${target.lat}&lng=${target.lng}`);
         const data = await res.json();
-        if (!res.ok || data.error) throw new Error(data.error || 'Failed to fetch hydrology data');
-
+        if (requestId !== hydroRequest) return;
+        if (!res.ok || data.error) throw new Error(data.error || 'River data unavailable.');
         hydroData = data;
         renderHydrologyUi(data);
         renderHydrologyMapMarker(data);
-
-        if (loader) loader.style.display = 'none';
-        if (results) results.style.display = 'block';
-        if (btn) btn.disabled = false;
-        toast(`Copernicus GloFAS: ${data.hydrology.current_discharge_m3s} m³/s · ${data.hydrology.alert_badge}`, 'ok', 3500);
-
-    } catch (err) {
-        console.error('Error fetching hydrology data:', err);
-        hydroData = null;
-        hydroLayers?.clearLayers();
-        if (loader) loader.style.display = 'none';
-        if (btn) btn.disabled = false;
-        toast('Hydrology query failed: ' + err.message, 'err');
+        results.style.display = 'block';
+        status.textContent = data.data_source.river_valid_date_utc
+            ? `Model valid date ${data.data_source.river_valid_date_utc} UTC · retrieved ${formatForecastUtc(data.data_source.retrieved_at_utc)}`
+            : `Gauge observation retrieved ${formatForecastUtc(data.data_source.retrieved_at_utc)} · GloFAS unavailable`;
+    } catch (error) {
+        if (requestId === hydroRequest) status.textContent = error.message;
+    } finally {
+        if (requestId === hydroRequest) {
+            loader.style.display = 'none';
+            btn.disabled = false;
+        }
     }
+}
+
+function flowLabel(value) {
+    return Number.isFinite(value) ? `${value.toLocaleString(undefined, {maximumFractionDigits: 2})} m³/s` : 'Unavailable';
 }
 
 function renderHydrologyUi(data) {
     const h = data.hydrology;
-    const s = data.station;
-
-    const nameEl = document.getElementById('hydro-res-name');
-    const coordsEl = document.getElementById('hydro-res-coords');
-    if (nameEl) nameEl.textContent = s.name;
-    if (coordsEl) coordsEl.textContent = s.coordinates;
-
-    const disEl = document.getElementById('hydro-metric-discharge');
-    const meanEl = document.getElementById('hydro-metric-mean');
-    const soilEl = document.getElementById('hydro-metric-soil');
-    const elevEl = document.getElementById('hydro-metric-elev');
-
-    if (disEl) disEl.textContent = `${h.current_discharge_m3s.toLocaleString()} m³/s`;
-    if (meanEl) meanEl.textContent = `${h.historical_mean_m3s.toLocaleString()} m³/s`;
-    if (soilEl) soilEl.textContent = h.soil_moisture_m3m3 == null ? 'Unavailable' : `${h.soil_moisture_m3m3} m³/m³`;
-    if (elevEl) elevEl.textContent = s.elevation_m == null ? 'Unavailable' : `${s.elevation_m} m`;
-
-    const stageCard = document.getElementById('hydro-stage-card');
-    const stageTitle = document.getElementById('hydro-stage-title');
-    const stageBadge = document.getElementById('hydro-stage-badge');
-    const stageDesc = document.getElementById('hydro-stage-desc');
-
-    if (stageCard) {
-        stageCard.style.borderColor = h.alert_color;
-        stageCard.style.background = `${h.alert_color}14`;
-    }
-    if (stageTitle) {
-        stageTitle.textContent = `Alert Level: ${h.alert_stage.replace(/_/g, ' ')}`;
-        stageTitle.style.color = h.alert_color;
-    }
-    if (stageBadge) {
-        stageBadge.textContent = h.alert_badge;
-        stageBadge.style.color = h.alert_color;
-        stageBadge.style.background = `${h.alert_color}25`;
-    }
-    if (stageDesc) {
-        stageDesc.textContent = h.alert_description;
-    }
-
-    const peakEl = document.getElementById('hydro-peak-val');
-    if (peakEl) peakEl.textContent = `Peak: ${h.peak_forecast_m3s.toLocaleString()} m³/s`;
-
-    const listEl = document.getElementById('hydro-forecast-list');
-    const series = data.forecast_7day || [];
-    if (listEl) {
-        listEl.innerHTML = series.map((item, i) => {
-            const flowVal = item.discharge_m3s;
-            const meanVal = item.mean_m3s;
-            const pct = flowVal == null ? 0 : Math.min(100, Math.round((flowVal / Math.max(h.peak_forecast_m3s, 1)) * 100));
-            const diffPct = flowVal == null || !(meanVal > 0) ? null : Math.round(((flowVal - meanVal) / meanVal) * 100);
-            const diffColor = diffPct >= 40 ? '#ef4444' : (diffPct >= 15 ? '#fbbf24' : '#34d399');
-
-            return `
-                <div style="background: var(--bg-2); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; margin-bottom: 6px;">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 4px;">
-                        <span style="font-weight:700; font-size:11.5px; color:#f1f5f9;">📅 ${item.date}</span>
-                        <span style="font-size:12px; font-weight:800; color:#38bdf8;">${flowVal == null ? 'Unavailable' : flowVal.toLocaleString() + ' m³/s'}</span>
-                    </div>
-                    <div style="background: rgba(255,255,255,0.08); height: 6px; border-radius: 3px; overflow: hidden; margin-bottom: 4px;">
-                        <div style="background: var(--accent); width: ${pct}%; height: 100%;"></div>
-                    </div>
-                    <div style="display:flex; justify-content:space-between; font-size:10.5px; color:var(--text-2);">
-                        <span>Baseline: ${meanVal == null ? 'Unavailable' : meanVal.toLocaleString() + ' m³/s'}</span>
-                        <span style="color:${diffColor}; font-weight:600;">${diffPct == null ? '' : (diffPct >= 0 ? '+' : '') + diffPct + '% vs normal'}</span>
-                    </div>
-                </div>
-            `;
-        }).join('');
+    const station = data.station;
+    document.getElementById('hydro-res-name').textContent = station?.name ?? 'GloFAS model unavailable';
+    document.getElementById('hydro-res-coords').textContent = station?.coordinates ?? '';
+    document.getElementById('hydro-metric-discharge').textContent = flowLabel(h.current_discharge_m3s);
+    document.getElementById('hydro-metric-mean').textContent = flowLabel(h.ensemble_mean_m3s);
+    document.getElementById('hydro-metric-soil').textContent = h.soil_moisture_m3m3 == null ? 'Unavailable' : `${h.soil_moisture_m3m3} m³/m³`;
+    document.getElementById('hydro-metric-elev').textContent = station?.elevation_m == null ? 'Unavailable' : `${station.elevation_m} m`;
+    document.getElementById('hydro-stage-desc').textContent = h.ensemble_p25_m3s == null
+        ? 'Unavailable'
+        : `${flowLabel(h.ensemble_p25_m3s)} to ${flowLabel(h.ensemble_p75_m3s)}`;
+    document.getElementById('hydro-peak-val').textContent = h.peak_forecast_date_utc
+        ? `Peak ${flowLabel(h.peak_forecast_m3s)} · ${h.peak_forecast_date_utc} · ${h.forecast_days_available}/7 days`
+        : 'Unavailable';
+    const observed = data.observation;
+    document.getElementById('hydro-observed').textContent = observed
+        ? `USGS ${observed.station_id} · ${flowLabel(observed.discharge_m3s)} · ${formatForecastUtc(observed.observed_at_utc)} · ${observed.distance_km} km from target${observed.provisional ? ' · Provisional' : ''}`
+        : data.observation_status === 'unavailable'
+            ? 'USGS observation service unavailable for this lookup.'
+            : 'No recent USGS discharge observation near this target.';
+    const list = document.getElementById('hydro-forecast-list');
+    list.replaceChildren();
+    for (const day of data.forecast_7day) {
+        const row = document.createElement('div');
+        row.style.cssText = 'padding: 6px 8px; border-bottom: 1px solid var(--border-base); font-size: 11px;';
+        const daily = document.createElement('strong');
+        daily.textContent = `${day.date} · ${flowLabel(day.discharge_m3s)}`;
+        const range = document.createElement('div');
+        range.textContent = day.ensemble_p25_m3s == null
+            ? 'Ensemble range unavailable'
+            : `Ensemble range · ${flowLabel(day.ensemble_p25_m3s)} to ${flowLabel(day.ensemble_p75_m3s)}`;
+        row.append(daily, range);
+        list.appendChild(row);
     }
 }
 
 function renderHydrologyMapMarker(data) {
-    if (!hydroLayers) {
-        hydroLayers = L.featureGroup().addTo(map);
-    } else {
-        hydroLayers.clearLayers();
+    if (!hydroLayers) hydroLayers = L.featureGroup().addTo(map);
+    else hydroLayers.clearLayers();
+    const {station, observation} = data;
+    if (station) {
+        const label = document.createElement('div');
+        label.textContent = `GloFAS model cell · ${station.coordinates} · ${flowLabel(data.hydrology.current_discharge_m3s)}`;
+        L.circleMarker([station.lat, station.lng], {radius: 9, color: '#38bdf8'}).addTo(hydroLayers).bindPopup(label);
     }
-
-    const s = data.station;
-    const h = data.hydrology;
-
-    const icon = L.divIcon({
-        className: 'custom-action-divicon',
-        html: `
-            <div style="position:relative; width:34px; height:34px; display:flex; align-items:center; justify-content:center; background:#0d1322; border:2px solid ${h.alert_color}; border-radius:50%; box-shadow:0 2px 6px rgba(0,0,0,0.6); cursor:pointer;">
-                <span style="font-size:15px;">🌊</span>
-            </div>
-        `,
-        iconSize: [34, 34],
-        iconAnchor: [17, 17],
-        popupAnchor: [0, -17]
-    });
-
-    hydroStationMarker = L.marker([s.lat, s.lng], { icon: icon }).addTo(hydroLayers);
-
-    const popupHtml = `
-        <div style="font-family:'Inter',system-ui,sans-serif; min-width:260px; max-width:300px; color:#f1f5f9;">
-            <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid rgba(255,255,255,0.12); padding-bottom:6px; margin-bottom:8px;">
-                <span style="font-weight:700; font-size:13px; color:#38bdf8;">🌊 Copernicus GloFAS model grid cell</span>
-                <span class="chip" style="font-size:9.5px; background:${h.alert_color}22; color:${h.alert_color};">${h.alert_stage}</span>
-            </div>
-            <div style="font-size:12px; line-height:1.6; margin-bottom:8px;">
-                <div>🌊 Modelled River Discharge: <b style="color:#38bdf8; font-size:13px;">${h.current_discharge_m3s.toLocaleString()} m³/s</b></div>
-                <div>📊 10-Yr Historical Mean: <b>${h.historical_mean_m3s.toLocaleString()} m³/s</b> (${h.flow_anomaly_pct >= 0 ? '+' : ''}${h.flow_anomaly_pct}%)</div>
-                <div>💧 Soil Moisture: <b>${h.soil_moisture_m3m3 == null ? 'Unavailable' : h.soil_moisture_m3m3 + ' m³/m³'}</b></div>
-                <div>🏔️ DEM Elevation: <b>${s.elevation_m == null ? 'Unavailable' : s.elevation_m + ' meters'}</b></div>
-                <div>📍 Catchment GPS: <b style="font-family:'JetBrains Mono',monospace; font-size:11px;">${s.coordinates}</b></div>
-            </div>
-            <div style="font-size:11px; color:#94a3b8; background:rgba(255,255,255,0.05); padding:6px 8px; border-radius:6px; border:1px solid rgba(255,255,255,0.08);">
-                <b>Status:</b> ${h.alert_description}
-            </div>
-        </div>
-    `;
-
-    hydroStationMarker.bindPopup(popupHtml, { maxWidth: 320 });
-    map.flyTo([s.lat, s.lng], 13, { duration: 1.0 });
-    setTimeout(() => hydroStationMarker.openPopup(), 400);
+    if (observation) {
+        const label = document.createElement('div');
+        label.textContent = `USGS ${observation.station_id} · ${flowLabel(observation.discharge_m3s)} · ${formatForecastUtc(observation.observed_at_utc)}`;
+        L.circleMarker([observation.lat, observation.lng], {radius: 7, color: '#34d399'}).addTo(hydroLayers).bindPopup(label);
+    }
+    const bounds = hydroLayers.getBounds();
+    if (bounds.isValid()) map.fitBounds(bounds, {padding: [40, 40], maxZoom: 13});
 }
 
 function clearHydrologyLayers() {
-    if (hydroLayers) {
-        hydroLayers.clearLayers();
-    }
-    const results = document.getElementById('hydro-results');
-    if (results) results.style.display = 'none';
-    toast('Cleared river gauges from map.', 'info', 1600);
+    hydroRequest++;
+    hydroData = null;
+    hydroLayers?.clearLayers();
+    document.getElementById('hydro-results').style.display = 'none';
+    document.getElementById('hydro-loader').style.display = 'none';
+    document.getElementById('fetchHydroBtn').disabled = false;
+    document.getElementById('hydro-status').textContent = 'Fetch the river forecast for the selected target.';
 }
 // Initialize prediction layers on map
 if (typeof initPredictLayers === 'function') {
@@ -5841,8 +5229,8 @@ try {
     <div class="modal-box" style="background:#111725; border:1px solid rgba(255,255,255,0.12); border-radius:14px; max-width:880px; width:92%; max-height:85vh; display:flex; flex-direction:column; box-shadow:0 25px 60px rgba(0,0,0,0.7);">
         <div class="modal-header" style="display:flex; justify-content:space-between; align-items:center; padding:16px 20px; border-bottom:1px solid rgba(255,255,255,0.08);">
             <div>
-                <h3 style="margin:0; font-size:16px; font-weight:700; color:#38bdf8;">🛰️ Real-Time Multi-Factor Environmental Telemetry</h3>
-                <span style="font-size:11.5px; color:#94a3b8;">24 Live Environmental & Hydrological Factors Ingested from Authoritative Public APIs</span>
+                <h3 style="margin:0; font-size:16px; font-weight:700; color:#38bdf8;">Predict inputs and provenance</h3>
+                <span style="font-size:11.5px; color:#94a3b8;">Provider values, modeled inputs, and derived factors</span>
             </div>
             <button onclick="closeFactorsModal()" style="background:transparent; border:none; color:#cbd5e1; font-size:22px; cursor:pointer; padding:2px 8px; border-radius:6px;">✕</button>
         </div>
@@ -5851,7 +5239,7 @@ try {
                 <thead>
                     <tr style="text-align:left; color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:0.5px; border-bottom:1px solid rgba(255,255,255,0.1);">
                         <th style="padding:8px 10px;">Factor / Parameter</th>
-                        <th style="padding:8px 10px;">Live Measured Value</th>
+                        <th style="padding:8px 10px;">Value</th>
                         <th style="padding:8px 10px;">Authoritative Source</th>
                         <th style="padding:8px 10px;">Data Provenance</th>
                     </tr>
@@ -5979,42 +5367,5 @@ try {
     </div>
 </div>
 
-<!-- ══ Live HTTP Provenance Audit Drawer Modal ══ -->
-<div id="provenance-modal" class="provenance-drawer-overlay">
-    <div class="provenance-drawer-box">
-        <div style="padding:14px 18px; border-bottom:1px solid rgba(255,255,255,0.1); display:flex; justify-content:space-between; align-items:center;">
-            <div style="display:flex; align-items:center; gap:8px;">
-                <span style="font-size:18px;">📋</span>
-                <div>
-                    <div style="font-weight:700; font-size:14px; color:#f8fafc;">Live External Data Provenance Audit Trail</div>
-                    <div style="font-size:11px; color:#94a3b8;">Real-time capture of external API calls, HTTP status codes, latencies, payloads, and SHA-256 hashes</div>
-                </div>
-            </div>
-            <button class="btn btn-ghost" style="width:auto; padding:5px 12px; font-size:12px;" onclick="closeProvenanceDrawer()">✕ Close</button>
-        </div>
-        <div style="padding:10px 18px; background:rgba(0,0,0,0.2); border-bottom:1px solid rgba(255,255,255,0.06); display:flex; justify-content:space-between; align-items:center; font-size:11.5px;">
-            <div>Scan Target: <b id="prov-target-coords">--</b> · Total Authoritative Requests: <b id="prov-total-count" style="color:#38bdf8;">0</b></div>
-            <div style="color:#2dd4bf; font-weight:600;">🔒 Tamper-Evident SHA-256 Verified</div>
-        </div>
-        <div class="provenance-table-wrap" style="padding:14px 18px;">
-            <table class="provenance-table">
-                <thead>
-                    <tr>
-                        <th style="width:30px;">#</th>
-                        <th style="width:150px;">Source / Product</th>
-                        <th>API Endpoint / Parameters</th>
-                        <th style="width:65px;">Status</th>
-                        <th style="width:65px;">Latency</th>
-                        <th style="width:130px;">Timestamp (UTC)</th>
-                        <th style="width:90px;">Payload Hash</th>
-                    </tr>
-                </thead>
-                <tbody id="provenance-tbody">
-                    <!-- Populated dynamically via predict-ui.js -->
-                </tbody>
-            </table>
-        </div>
-    </div>
-</div>
 </body>
 </html>

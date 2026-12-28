@@ -36,7 +36,8 @@ import uvicorn
 
 def fetch(self, method, url, **kwargs):
     parts = urlsplit(url)
-    lat = float(parse_qs(parts.query).get('latitude', ['0'])[0].split(',')[0])
+    params = kwargs.get('params') or {}
+    lat = float(str(params.get('latitude', parse_qs(parts.query).get('latitude', ['0'])[0])).split(',')[0])
     now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     dates = [(now.date() + timedelta(days=i)).isoformat() for i in range(7)]
     response = requests.Response()
@@ -46,10 +47,43 @@ def fetch(self, method, url, **kwargs):
     elif lat < 27:
         raise requests.ConnectionError('fixture outage')
     elif parts.path == '/v1/flood':
-        if lat == 28:
-            dates[0] = (now.date() - timedelta(days=3)).isoformat()
-        data = {'daily': {'time': dates, 'river_discharge': [0]*7, 'river_discharge_mean': [10]*7}}
+        if params.get('start_date'):
+            if lat == 37:
+                raise requests.ConnectionError('archive unavailable')
+            start = datetime.fromisoformat(params['start_date']).date()
+            end = datetime.fromisoformat(params['end_date']).date()
+            days = (end - start).days + 1
+            data = {'daily': {'time': [(start + timedelta(days=i)).isoformat() for i in range(days)], 'river_discharge': [20] * days}}
+        else:
+            if lat == 28:
+                dates[0] = (now.date() - timedelta(days=3)).isoformat()
+            data = {'daily': {'time': dates, 'river_discharge': list(range(7)) if lat == 30 else [0]*7, 'river_discharge_mean': [10]*7}}
     elif parts.path == '/v1/forecast':
+        if params.get('start_hour'):
+            start = datetime.fromisoformat(params['start_hour'])
+            times = [(start + timedelta(hours=i)).isoformat(timespec='minutes') for i in range(73)]
+            ecmwf = 'precipitation_ecmwf_ifs025'
+            noaa = 'precipitation_gfs_seamless'
+            if lat == 36:
+                raise requests.ConnectionError('both comparison feeds unavailable')
+            data = {'utc_offset_seconds': 0, 'hourly_units': {ecmwf: 'mm', noaa: 'mm'},
+                    'hourly': {'time': times, ecmwf: [99] + [2] * 72, noaa: [99] + [1] * 72}}
+            if lat == 35:
+                data['hourly'][ecmwf][-1] = None
+            response._content = __import__('json').dumps(data).encode()
+            return response
+        params = parse_qs(parts.query)
+        if 'forecast_hours' in params:
+            count = int(params['forecast_hours'][0])
+            ecmwf = 'ecmwf' in params['models'][0]
+            amounts = [99] + [2 if ecmwf else 1] * (count - 1)
+            if lat == 36 or (lat == 35 and ecmwf):
+                amounts[-1] = None
+            response._content = __import__('json').dumps({
+                'utc_offset_seconds': 0, 'hourly_units': {'precipitation': 'mm'},
+                'hourly': {'time': [(now + timedelta(hours=i)).strftime('%Y-%m-%dT%H:%M') for i in range(count)], 'precipitation': amounts},
+            }).encode()
+            return response
         hours = [(now + timedelta(hours=i)).strftime('%Y-%m-%dT%H:%M') for i in range(-72, 96)]
         hourly = {key: [value] * len(hours) for key, value in {
             'precipitation': 0, 'temperature_2m': 19, 'relative_humidity_2m': 60,
@@ -58,7 +92,11 @@ def fetch(self, method, url, **kwargs):
         }.items()}
         if lat == 29:
             hourly['precipitation'][72] = None
-        data = {'hourly': {'time': hours, **hourly}, 'current': {'soil_moisture_0_to_1cm': 0}}
+        if lat == 35:
+            hourly['cape'] = []
+            hourly['soil_moisture_9_to_27cm'] = []
+        data = {'utc_offset_seconds': 0, 'hourly': {'time': hours, **hourly},
+                'current': {'time': now.strftime('%Y-%m-%dT%H:%M'), 'soil_moisture_0_to_1cm': 0}}
     elif parts.path == '/v1/elevation':
         data = {'elevation': [0, 1, 2, 3, 4]}
     else:
@@ -69,6 +107,14 @@ def fetch(self, method, url, **kwargs):
 
 requests.Session.request = fetch
 import main
+import numpy as np
+import terrain_spread
+
+def terrain_grid(bbox, crs, transform, dims):
+    if bbox[1] > 36:
+        raise terrain_spread.TerrainUnavailable("Copernicus elevation coverage is unavailable in fixture.")
+    return np.zeros(dims), np.ones(dims, dtype=bool), False
+terrain_spread._load_grid = terrain_grid
 
 def osm(lat, lon, radius):
     return {'status': 'AVAILABLE', 'estimated_impervious_pct': 0}, None
@@ -80,7 +126,8 @@ def sar_scene(lat, lng, extent_km):
     if lat == 34:
         return {'status': 'UNAVAILABLE', 'status_description': 'Fixture SAR unavailable'}
     return {'status': 'AVAILABLE', 'scene_id': f'fixture-sar-{lat:g}',
-            'acquisition_time': '2026-12-27T23:37:00Z', 'data_freshness': 'RECENT'}
+            'acquisition_time': (datetime.now(timezone.utc) - timedelta(hours=72 if lat == 35 else 12)).isoformat(),
+            'data_freshness': 'RECENT'}
 
 def sar_inference(bbox, stac):
     lat = round((bbox[1] + bbox[3]) / 2)
@@ -133,12 +180,24 @@ NODE_FIXTURE = """
 const axios = require('axios');
 axios.interceptors.request.use(config => {
   const url = new URL(config.url);
+  if (url.hostname === 'api.waterdata.usgs.gov') {
+    const [west, south] = config.params.bbox.split(',').map(Number);
+    const lat = south + 10 / 111.2;
+    const lng = west + 10 / 111.2 / Math.cos(lat * Math.PI / 180);
+    config.adapter = async () => ({status: 200, data: {features: [
+      {geometry: {coordinates: [lng,lat]}, properties: {monitoring_location_id:'USGS-00001', parameter_code:'00060', unit_of_measure:'ft^3/s', value:'100', time:new Date().toISOString(), approval_status:'Provisional'}},
+      {geometry: {coordinates: [lng,lat]}, properties: {monitoring_location_id:'USGS-00002', parameter_code:'00060', unit_of_measure:'ft^3/s', value:'4242', time:new Date(Date.now()-86400000).toISOString()}}
+    ]}});
+    return config;
+  }
   if (!url.hostname.endsWith('open-meteo.com')) return config;
   const lat = Number(url.searchParams.get('latitude'));
   config.adapter = async () => {
-    if (lat < 27 || !url.hostname.startsWith('flood-api.')) throw new Error('fixture outage');
-    const date = new Date(Date.now() - (lat === 28 ? 3 * 86400000 : 0)).toISOString().slice(0, 10);
-    return { status: 200, data: { daily: { time: [date], river_discharge: [0], river_discharge_mean: [10] } } };
+    if (lat < 27 || lat === 39.1 || !url.hostname.startsWith('flood-api.')) throw new Error('fixture outage');
+    const dates = Array.from({length:7}, (_, i) => new Date(Date.now() + (i-(lat === 28 ? 3 : 0))*86400000).toISOString().slice(0,10));
+    return {status:200, data:{latitude:lat+0.01, longitude:Number(url.searchParams.get('longitude'))+0.02, utc_offset_seconds:0,
+      daily_units:{river_discharge:'m³/s'}, daily:{time:lat === 28 ? dates.slice(0,1) : dates, river_discharge:[0,1,2,null,4,5,6],
+      river_discharge_mean:[10], river_discharge_p25:[4], river_discharge_p75:[15]}}};
   };
   return config;
 });
@@ -259,9 +318,77 @@ def test_missing_inputs_withhold_predictions_and_plans(stack):
     assert good.json()["factors"]["rainfall_24h"]["value"] == 0
     assert good.json()["factors"]["river_discharge"]["value"] == 0
     assert good.json()["factors"]["elevation"]["value"] == 0
-    assert good.json()["factors"]["national_river_gauge"]["status"] == "MODEL_FORECAST"
-    assert good.json()["factors"]["nasa_satellite_precipitation"]["status"] == "UNAVAILABLE"
+    assert good.json()["factors"]["river_discharge"]["status"] == "MODEL_FORECAST"
+    assert good.json()["factors"]["historical_mean_discharge"]["value"] == 20
+    assert "historical_return_period" not in good.json()["factors"]
     assert db.predictions.count_documents({}) == previous + 1
+
+
+def test_predict_live_sources_sar_optional_history_replay_and_input_validation(stack):
+    base, _, db = stack
+    for body in ({"lat": 91, "lng": 1}, {**POINT, "radius_km": 0}, {**POINT, "run_sar_inference": "false"}):
+        assert post(base, "unified-prediction", body).status_code == 400
+    previous = db.predictions.count_documents({})
+    assert post(base, "unified-prediction", {**POINT, "lat": 37}).status_code == 503
+    assert db.predictions.count_documents({}) == previous
+    for lat, enabled, satellite, spatial in (
+        (30, False, "NOT_REQUESTED", "AWAITING_SAR_EVIDENCE"), (30, True, "AVAILABLE", "ASSESSED"),
+        (32, True, "AVAILABLE", "NO_SAR_DETECTIONS"), (34, True, "UNAVAILABLE", "AWAITING_SAR_EVIDENCE"),
+        (35, True, "STALE", "AWAITING_SAR_EVIDENCE"),
+    ):
+        response = post(base, "unified-prediction", {**POINT, "lat": lat, "run_sar_inference": enabled})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["satellite_evidence"]["status"] == satellite
+        assert body["spatial_impact"]["status"] == spatial
+        assert body["storage"] == "mongodb"
+        timeline = body["prediction"]["risk_timeline"]
+        assert [point["hours"] for point in timeline] == [0, 6, 12, 24, 48, 72]
+        assert body["prediction"]["risk_score"] == timeline[0]["risk_score"]
+        assert body["prediction"]["peak_risk_score"] == max(point["risk_score"] for point in timeline)
+        if lat == 30:
+            today = datetime.fromisoformat(timeline[0]["timestamp"]).date()
+            assert [point["river_discharge_m3s"] for point in timeline] == [
+                (datetime.fromisoformat(point["timestamp"]).date() - today).days for point in timeline
+            ]
+        assert not any("confidence_interval" in point for point in timeline)
+        assert body["data_sources"]["baseline"]["mean_m3s"] == 20
+        assert body["model_metadata"]["risk_score_type"] == "COMPOSITE_INDEX"
+        assert len(body["geojson"]["features"]) == (2 if spatial == "ASSESSED" else 0)
+        assert body["spatial_impact"]["mapped_building_overlaps"] == (1 if spatial == "ASSESSED" else None)
+        replay = requests.get(f"{base}/api/prediction-history/{body['_id']}", timeout=10)
+        assert replay.status_code == 200
+        saved = replay.json()
+        assert saved["geojson"] == body["geojson"] and saved["data_sources"] == body["data_sources"]
+    history = requests.get(f"{base}/api/prediction-history", params={"lat": 30, "lng": 91}, timeout=10).json()["history"]
+    assert history and all(record["report_version"] == 2 for record in history)
+    assert requests.get(f"{base}/api/prediction-history", params={"lat": 30}, timeout=10).status_code == 400
+    assert requests.get(f"{base}/api/prediction-history/not-an-id", timeout=10).status_code == 404
+
+
+def test_predict_compares_live_models_and_keeps_optional_outages_separate(stack):
+    base, _, _ = stack
+    for lat, state in ((30, 'AVAILABLE'), (35, 'PARTIAL'), (36, 'UNAVAILABLE')):
+        response = post(base, 'unified-prediction', {'lat': lat, 'lng': 91})
+        assert response.status_code == 200, response.text
+        data = response.json()
+        comparison = data['rainfall_comparison']
+        assert comparison['status'] == state
+        assert [item['hours'] for item in comparison['horizons']] == [6, 12, 24, 48, 72]
+        models = comparison['horizons'][-1]['models']
+        if state != 'UNAVAILABLE':
+            assert models['NOAA GFS']['precipitation_mm'] == 72
+        if state == 'AVAILABLE':
+            assert models['ECMWF IFS']['precipitation_mm'] == 144
+            assert models['ECMWF IFS']['risk_score'] > models['NOAA GFS']['risk_score']
+        elif state == 'PARTIAL':
+            assert 'ECMWF IFS' not in models
+            assert data['factors']['atmospheric_instability_cape']['value'] is None
+            assert data['factors']['soil_moisture_root']['status'] == 'UNAVAILABLE'
+        else:
+            assert models == {}
+        stored = requests.get(f"{base}/api/prediction-history/{data['_id']}", timeout=10)
+        assert stored.json()['rainfall_comparison'] == comparison
 
 
 def test_gauge_outage_stale_and_real_zero(stack):
@@ -278,6 +405,65 @@ def test_gauge_outage_stale_and_real_zero(stack):
         assert body["hydrology"]["soil_moisture_m3m3"] is None
         assert body["station"]["elevation_m"] is None
         assert body["data_source"]["river_data_class"] == "MODEL_FORECAST"
+        assert body["station"]["lat"] == 27.01
+        assert body["hydrology"]["ensemble_mean_m3s"] == 10
+        assert body["hydrology"]["ensemble_p25_m3s"] == 4
+        assert "historical_mean_m3s" not in body["hydrology"]
+        assert "alert_stage" not in body["hydrology"]
+        assert body["forecast_7day"][3]["discharge_m3s"] is None
+        assert body["hydrology"]["forecast_days_available"] == 6
+
+
+def test_gauge_keeps_physical_observation_separate_and_survives_model_outage(stack):
+    base, _, _ = stack
+    for lat in (38.95, 39.1):
+        result = requests.get(f"{base}/api/hydrology-station", params={"lat": lat, "lng": -77.12}, timeout=10)
+        assert result.status_code == 200, result.text
+        body = result.json()
+        assert body["observation"]["station_id"] == "USGS-00001"
+        assert body["observation"]["discharge_m3s"] == pytest.approx(2.832)
+        assert body["observation"]["provisional"] is True
+        assert body["hydrology"]["current_discharge_m3s"] == (None if lat == 39.1 else 0)
+        assert len(body["forecast_7day"]) == (0 if lat == 39.1 else 7)
+
+
+def test_timeline_accepts_72_future_hours_with_independent_model_fallback(stack):
+    from shapely.geometry import mapping, shape
+
+    base, _, _ = stack
+    for lat in (30, 35, 36, 37):
+        sar = post(base, "sar/multiscale", {"lat": lat, "lng": 91})
+        features = sar.json()["geojson"]["features"]
+        if not features:
+            pytest.fail("Timeline regression requires SAR polygons")
+        # The SAR fixture normally uses 10 m test polygons for building overlaps.
+        # Give the scenario several 30 m cell centers inside each detection.
+        features = [{**feature, "geometry": mapping(shape(feature["geometry"]).buffer(.00035))}
+                    for feature in features]
+        request = {"flood_polygons": features, "bbox": [90.95, lat - .05, 91.05, lat + .05],
+                   "horizons": [6, 12, 24, 48, 72], "terrain_screening": True}
+        result = post(base, "forecast-flood", request)
+        assert result.status_code == (503 if lat >= 36 else 200), result.text
+        body = result.json()
+        if lat >= 36:
+            assert body["forecasts"] == {}
+            assert ("elevation" if lat == 37 else "precipitation") in body["error"]
+            continue
+        assert body["model_type"] == "terrain_screened_rainfall_scenario"
+        assert set(body["forecasts"]) == {f"t_plus_{hour}h" for hour in request["horizons"]}
+        end = body["forecasts"]["t_plus_72h"]
+        assert datetime.fromisoformat(end["valid_at_utc"]) - datetime.fromisoformat(body["reference_time_utc"]) == timedelta(hours=72)
+        assert end["precipitation_models_mm"]["noaa"] == 72
+        assert end["extent_geometry"] is None
+        assert end["recession_area_km2"] == body["base_area_km2"] > 0
+        if lat == 30:
+            assert end["precipitation_models_mm"]["ecmwf"] == 144
+            assert body["precipitation_driver"] == "ecmwf"
+        else:
+            assert body["precipitation_driver"] == "noaa"
+            assert "ecmwf" not in end["precipitation_models_mm"]
+    invalid = post(base, "forecast-flood", {**request, "horizons": [73]})
+    assert invalid.status_code == 422 and "72" in invalid.json()["error"]
 
 
 def test_forecast_and_mesh_outages(stack):

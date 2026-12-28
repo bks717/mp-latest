@@ -4,6 +4,7 @@ Multi-source probabilistic flood forecasting using ConvLSTM + rainfall covariate
 """
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 import torch.nn as nn
@@ -14,7 +15,8 @@ from shapely.geometry import shape, mapping, box
 from shapely.ops import unary_union
 from typing import Dict, List, Optional, Tuple
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from terrain_spread import TerrainUnavailable, build_scenario
 
 logger = logging.getLogger(__name__)
 
@@ -364,37 +366,97 @@ class HeuristicForecastService:
     def __init__(self):
         pass
 
-    def _fetch_open_meteo_weather(self, lat: float, lon: float, hours: int = 72) -> Tuple[List[float], float, float]:
-        """Fetch live ECMWF hourly precipitation, soil moisture, and Copernicus DEM elevation"""
-        precip_series = []
-        soil_moisture = None
-        elevation_m = None
-        
-        try:
-            url = f"https://api.open-meteo.com/v1/forecast?latitude={lat:.4f}&longitude={lon:.4f}&hourly=precipitation&current=soil_moisture_0_to_1cm&forecast_hours={hours}"
-            r = requests.get(url, headers={'User-Agent': 'FloodWatch/2.0'}, timeout=8)
-            if r.status_code == 200:
-                data = r.json()
-                precip = data.get("hourly", {}).get("precipitation", [])
-                if precip:
-                    precip_series = [float(x) for x in precip[:hours]]
-                sm = data.get("current", {}).get("soil_moisture_0_to_1cm")
-                if sm is not None:
-                    soil_moisture = float(sm)
-        except Exception as e:
-            logger.warning(f"Open-Meteo weather fetch failed: {e}")
+    def _fetch_open_meteo_weather(self, lat: float, lon: float, hours: int, *, point_elevation=True):
+        """Fetch two independent precipitation models and the scenario's site context."""
+        retrieved_at = datetime.now(timezone.utc)
+        reference = retrieved_at.replace(minute=0, second=0, microsecond=0)
+        expected = [(reference + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M") for i in range(1, hours + 1)]
+        coords = f"latitude={lat:.4f}&longitude={lon:.4f}"
+        weather = f"https://api.open-meteo.com/v1/forecast?{coords}&timezone=GMT"
+        rain_url = f"{weather}&hourly=precipitation&forecast_hours={hours + 1}"
+        sources = {
+            "ecmwf": f"{rain_url}&models=ecmwf_ifs025",
+            "noaa": f"{rain_url}&models=gfs_seamless",
+            "soil": f"{weather}&current=soil_moisture_0_to_1cm",
+        }
+        if point_elevation:
+            sources["elevation"] = f"https://api.open-meteo.com/v1/elevation?{coords}"
 
-        try:
-            url_dem = f"https://api.open-meteo.com/v1/elevation?latitude={lat:.4f}&longitude={lon:.4f}"
-            r_dem = requests.get(url_dem, headers={'User-Agent': 'FloodWatch/2.0'}, timeout=6)
-            if r_dem.status_code == 200:
-                elevs = r_dem.json().get("elevation", [])
-                if elevs and len(elevs) > 0:
-                    elevation_m = float(elevs[0])
-        except Exception as e:
-            logger.warning(f"Open-Meteo elevation fetch failed: {e}")
+        def fetch(url):
+            try:
+                response = requests.get(url, headers={"User-Agent": "FloodWatch/2.0"}, timeout=8)
+                response.raise_for_status()
+                return response.json()
+            except (requests.RequestException, ValueError) as exc:
+                logger.warning("Forecast input request failed: %s", type(exc).__name__)
+                return {}
 
-        return precip_series, soil_moisture, elevation_m
+        with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+            inputs = dict(zip(sources, pool.map(fetch, sources.values())))
+
+        precipitation = {}
+        for model in ("ecmwf", "noaa"):
+            data = inputs[model]
+            if data.get("utc_offset_seconds") != 0 or data.get("hourly_units", {}).get("precipitation") != "mm":
+                continue
+            hourly = data.get("hourly", {})
+            timestamps, amounts = hourly.get("time", []), hourly.get("precipitation", [])
+            if len(timestamps) != len(amounts) or len(set(timestamps)) != len(timestamps):
+                continue
+            by_hour = dict(zip(timestamps, amounts))
+            values = [by_hour.get(hour) for hour in expected]
+            if all(isinstance(value, (int, float)) and not isinstance(value, bool) and np.isfinite(value) and value >= 0 for value in values):
+                precipitation[model] = values
+
+        soil = None
+        current = inputs["soil"].get("current", {})
+        try:
+            soil_time = datetime.fromisoformat(current["time"]).replace(tzinfo=timezone.utc)
+            if inputs["soil"].get("utc_offset_seconds") == 0 and abs(retrieved_at - soil_time) <= timedelta(hours=1):
+                soil = float(current["soil_moisture_0_to_1cm"])
+        except (KeyError, TypeError, ValueError):
+            pass
+        elevations = inputs.get("elevation", {}).get("elevation") or []
+        terrain = elevations[0] if elevations and isinstance(elevations[0], (float, int)) else None
+        return precipitation, soil, terrain, reference, retrieved_at
+
+    def predict_terrain(self, flood_gdf: gpd.GeoDataFrame, bbox: List[float], horizons: List[int]) -> Dict:
+        west, south, east, north = bbox
+        lat, lon = (south + north) / 2, (west + east) / 2
+        precipitation, soil, _, reference, retrieved_at = self._fetch_open_meteo_weather(
+            lat, lon, max(horizons), point_elevation=False,
+        )
+        driver = "ecmwf" if "ecmwf" in precipitation else "noaa"
+        unavailable = {"status": "unavailable", "bbox": bbox, "forecasts": {}}
+        if not precipitation or soil is None or not 0 <= soil <= 1:
+            return {**unavailable, "error": "Current soil moisture or a complete hourly precipitation forecast is unavailable."}
+        try:
+            results, coverage = build_scenario(flood_gdf.geometry, bbox, precipitation[driver], soil, horizons)
+        except TerrainUnavailable as exc:
+            return {**unavailable, "error": str(exc)}
+        forecasts = {}
+        for hour, result in results.items():
+            forecasts[f"t_plus_{hour}h"] = {
+                **result,
+                "horizon_hours": hour,
+                "valid_at_utc": (reference + timedelta(hours=hour)).isoformat(),
+                "precipitation_models_mm": {
+                    model: round(sum(hourly[:hour]), 1) for model, hourly in precipitation.items()
+                },
+            }
+        return {
+            **coverage,
+            "status": "available",
+            "bbox": bbox,
+            "forecasts": forecasts,
+            "model_type": "terrain_screened_rainfall_scenario",
+            "coordinates": f"{lat:.4f}°, {lon:.4f}°",
+            "soil_moisture_m3m3": round(soil, 3),
+            "weather_source": "ECMWF IFS via Open-Meteo" if driver == "ecmwf" else "NOAA GFS via Open-Meteo",
+            "precipitation_driver": driver,
+            "reference_time_utc": reference.isoformat(),
+            "retrieved_at_utc": retrieved_at.isoformat(),
+        }
 
     def predict(self, flood_gdf: gpd.GeoDataFrame, bbox: List[float],
                 horizons: List[int] = [6, 12, 24, 48]) -> Dict:
@@ -410,16 +472,18 @@ class HeuristicForecastService:
         coords_str = f"{abs(c_lat):.4f}° {lat_dir}, {abs(c_lon):.4f}° {lng_dir}"
 
         # Fetch real rainfall, soil moisture, and DEM elevation
-        rainfall_series, soil_moisture, elevation_m = self._fetch_open_meteo_weather(c_lat, c_lon, max(horizons))
-        if (len(rainfall_series) < max(horizons) or soil_moisture is None or elevation_m is None
-                or not np.isfinite([*rainfall_series, soil_moisture, elevation_m]).all()):
+        precipitation, soil_moisture, elevation_m, reference, retrieved_at = self._fetch_open_meteo_weather(c_lat, c_lon, max(horizons))
+        model = "ecmwf" if "ecmwf" in precipitation else "noaa"
+        if (model not in precipitation or soil_moisture is None or elevation_m is None
+                or not 0 <= soil_moisture <= 1 or not np.isfinite(elevation_m)):
             return {
                 "status": "unavailable",
-                "error": "Forecast weather, soil moisture, or terrain data is unavailable.",
+                "error": "A complete, current hourly precipitation forecast, soil moisture, or elevation is unavailable.",
                 "forecasts": {},
                 "bbox": bbox,
             }
 
+        rainfall_series = precipitation[model]
         flood_union = unary_union(flood_gdf.geometry.tolist())
         try:
             base_area_km2 = gpd.GeoSeries([flood_union], crs="EPSG:4326").to_crs("EPSG:6933").area.iloc[0] / 1e6
@@ -454,9 +518,12 @@ class HeuristicForecastService:
             forecasts[f"t_plus_{horizon}h"] = {
                 "extent_geometry": mapping(clipped) if not clipped.is_empty else None,
                 "horizon_hours": horizon,
-                "method": "Hydrodynamic Inundation + ECMWF Precipitation & Copernicus DEM",
+                "valid_at_utc": (reference + timedelta(hours=horizon)).isoformat(),
+                "method": "Heuristic spread from the input inundation using modeled precipitation and soil moisture",
+                "clipped_to_analysis_area": not analysis_box.covers(buffered),
                 "spread_rate_kmh": spread_rate_kmh,
                 "accumulated_rain_mm": round(accum_rain, 1),
+                "precipitation_models_mm": {key: round(sum(values[:horizon]), 1) for key, values in precipitation.items()},
                 "rainfall_rate_mmh": round(rain_rate, 2),
                 "soil_moisture_m3m3": round(soil_moisture, 3),
                 "elevation_m": round(elevation_m, 1),
@@ -475,9 +542,14 @@ class HeuristicForecastService:
             "base_area_km2": round(base_area_km2, 2),
             "soil_moisture_m3m3": round(soil_moisture, 3),
             "elevation_m": round(elevation_m, 1),
-            "model_type": "Hydrodynamic Inundation + ECMWF/Open-Meteo Atmospheric Models",
-            "weather_source": "Open-Meteo ECMWF Global Atmospheric Models (Verified Real Data)",
-            "elevation_source": "Copernicus 30m Global DEM (Verified Real Data)",
+            "model_type": "Heuristic inundation spread scenario",
+            "weather_source": "ECMWF IFS via Open-Meteo" if model == "ecmwf" else "NOAA GFS via Open-Meteo",
+            "precipitation_driver": model,
+            "precipitation_models_available": sorted(precipitation),
+            "soil_moisture_source": "Open-Meteo Forecast API (automatic weather model selection)",
+            "elevation_source": "Open-Meteo Elevation API (Copernicus DEM; context at forecast center)",
+            "reference_time_utc": reference.isoformat(),
+            "weather_retrieved_at_utc": retrieved_at.isoformat(),
             "is_real_weather": True
         }
 
