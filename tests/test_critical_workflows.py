@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -192,6 +193,17 @@ def stack(tmp_path_factory):
         shutil.copy2(file, dashboard)
     for directory in ("alerts", "public"):
         shutil.copytree(REPO / "disaster-dashboard" / directory, dashboard / directory)
+    with ExitStack() as sqlite_cleanup:
+        old_db = sqlite3.connect(dashboard / "management.db")
+        sqlite_cleanup.callback(old_db.close)
+        old_db.executescript("""
+            CREATE TABLE inventory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, item_name TEXT NOT NULL, quantity INTEGER NOT NULL DEFAULT 0,
+                location TEXT NOT NULL, last_updated TEXT NOT NULL
+            );
+            INSERT INTO inventory (item_name, quantity, location, last_updated)
+                VALUES ('Legacy fixture stock', 7, 'Legacy store', '2026-12-28T08:00:00Z');
+        """)
     (api / "test_provider_launcher.py").write_text(AI_FIXTURE, encoding="utf-8")
     (dashboard / "test_providers.cjs").write_text(NODE_FIXTURE, encoding="utf-8")
     mongo_port, api_port, web_port, closed_web_port = [free_port() for _ in range(4)]
@@ -332,6 +344,117 @@ def test_impact_matrix_distinguishes_missing_inputs_and_zero_overlap(stack):
         if lat == 32:
             again = post(base, "impact/multiscale", {"lat": lat, "lng": 91}).json()
             assert again["sar_evidence"]["reused_scan"] and again["impact_status"] == expected
+
+
+def test_agency_registers_require_operator_and_support_validated_updates(stack):
+    base, closed, _ = stack
+    for register in ("inventory", "evacuees", "personnel"):
+        assert requests.get(f"{base}/api/{register}", timeout=10).status_code == 401
+    assert requests.get(f"{closed}/api/agency-ops/handovers", timeout=10).status_code == 503
+    assert post(base, "inventory", {"item_name": "Fixture kits", "quantity": -1, "location": "HQ"}, headers=AUTH).status_code == 400
+    for path, original, edit in (
+        ("inventory", {"item_name": "Fixture kits", "quantity": 0, "location": "HQ"}, {"quantity": 4}),
+        ("evacuees", {"name": "Fixture case", "age": 0, "status": "evacuated", "shelter_id": "S-1"}, {"status": "safe"}),
+        ("personnel", {"name": "Fixture call sign", "role": "rescue", "status": "available"}, {"status": "deployed", "assigned_zone": "Zone 1"}),
+    ):
+        create = post(base, path, original, headers=AUTH)
+        assert create.status_code == 201, create.text
+        record_id = create.json()["id"]
+        url = f"{base}/api/{path}/{record_id}"
+        change = requests.put(url, json={**original, **edit}, headers=AUTH, timeout=10)
+        assert change.status_code == 200, change.text
+        result = requests.get(f"{base}/api/{path}", headers=AUTH, timeout=10)
+        record = next(row for row in result.json() if row["id"] == record_id)
+        assert all(record[key] == entry for key, entry in edit.items())
+        assert requests.delete(url, headers=AUTH, timeout=10).status_code == 200
+        assert requests.delete(url, headers=AUTH, timeout=10).status_code == 404
+
+
+def test_agency_inventory_adjustments_are_audited_and_safe_to_retry(stack):
+    base, _, _ = stack
+    existing = requests.get(base + "/api/inventory", headers=AUTH, timeout=10).json()
+    original = next(row for row in existing if row["item_name"] == "Legacy fixture stock")
+    assert (original["quantity"], original["location"], original["reorder_level"]) == (7, "Legacy store", None)
+    entry = post(base, "inventory", {
+        "item_name": "Fixture blankets", "location": "East store", "quantity": 10, "reorder_level": 3,
+    }, headers=AUTH)
+    assert entry.status_code == 201, entry.text
+    item_url = f"{base}/api/inventory/{entry.json()['id']}"
+    adjustment = {"delta": -7, "reason": "Stocktake correction", "request_id": "stock-1", "expected_quantity": 10}
+
+    def adjust(**changes):
+        return requests.patch(item_url + "/stock", json={**adjustment, **changes}, headers=AUTH, timeout=10)
+
+    assert requests.patch(item_url + "/stock", json=adjustment, timeout=10).status_code == 401
+    assert requests.get(item_url + "/movements", timeout=10).status_code == 401
+    first = adjust()
+    assert first.status_code == 200, first.text
+    assert first.json()["item"]["quantity"] == 3
+    assert first.json()["item"]["reorder_level"] == 3
+    assert adjust().json()["item"]["quantity"] == 3
+    assert adjust(delta=-6).status_code == 409
+    assert adjust(request_id="stale").status_code == 409
+    assert adjust(request_id="negative", expected_quantity=3, delta=-4).status_code == 422
+    assert adjust(request_id="no-note", reason="").status_code == 400
+
+    edit = requests.put(item_url, json={"item_name": "Fixture blankets", "location": "Main store"}, headers=AUTH, timeout=10)
+    assert edit.status_code == 200, edit.text
+    latest = adjust(request_id="stock-2", expected_quantity=3, delta=2)
+    assert latest.status_code == 200, latest.text
+    assert latest.json()["item"]["quantity"] == 5
+    assert latest.json()["item"]["location"] == "Main store"
+    assert latest.json()["item"]["reorder_level"] == 3
+    history = requests.get(item_url + "/movements", headers=AUTH, timeout=10).json()["movements"]
+    assert [(row["quantity_before"], row["quantity_after"]) for row in history] == [(3, 5), (10, 3)]
+    assert all(row["operator"] == "exercise-reviewer" and row["reason"] == "Stocktake correction" for row in history)
+    assert requests.delete(item_url, headers=AUTH, timeout=10).status_code == 200
+
+
+def test_agency_handover_captures_exact_evidence_and_tracks_assignments(stack):
+    base, _, _ = stack
+    assert post(base, "impact/multiscale", {"lat": 30, "lng": 91}).status_code == 200
+    root = f"{base}/api/agency-ops"
+    assert requests.get(f"{root}/evidence", timeout=10).status_code == 401
+    evidence = requests.get(f"{root}/evidence", headers=AUTH, timeout=10).json()["evidence"]
+    exact = next(entry for entry in evidence if entry["coordinates"]["lat"] == 30)
+    draft = {
+        "request_id": "fixture-handover", "title": "Fixture flood shift", "shift_hours": 8,
+        "evidence_id": exact["id"], "briefing": "Verify mapped exposure in the field.",
+        "tasks": [{"objective": "Review road overlap", "team": "Planning"}, {"objective": "Check facility access", "team": "Logistics"}],
+    }
+    assert post(base, "agency-ops/handovers", draft).status_code == 401
+    unknown = post(base, "agency-ops/handovers", {**draft, "evidence_id": "a" * 24}, headers=AUTH)
+    assert unknown.status_code == 404, unknown.text
+    creation = post(base, "agency-ops/handovers", draft, headers=AUTH)
+    assert creation.status_code == 201, creation.text
+    saved = creation.json()
+    assert saved["evidence"] == exact
+    assert saved["evidence"]["scene_id"] == "fixture-sar-30"
+    assert saved["operator"] == "exercise-reviewer"
+    assert all(task["state"] == "open" for task in saved["tasks"])
+    retry = post(base, "agency-ops/handovers", draft, headers=AUTH)
+    assert retry.status_code == 200 and retry.json()["id"] == saved["id"]
+    item_url = f"{root}/handovers/{saved['id']}"
+    task_url = f"{item_url}/tasks/{saved['tasks'][0]['id']}"
+
+    def change(state, version, note=""):
+        return requests.patch(task_url, json={"state": state, "version": version, "note": note}, headers=AUTH, timeout=10)
+
+    assert change("done", 0, "Skipped start").status_code == 409
+    assert change("blocked", 0).status_code == 400
+    assert change("blocked", 0, "Awaiting road inspection").status_code == 200
+    assert change("in_progress", 0).status_code == 409
+    assert change("in_progress", 1).status_code == 200
+    assert change("done", 2, "Inspection note recorded").status_code == 200
+    brief = requests.get(item_url + "/briefing", headers=AUTH, timeout=10)
+    assert brief.status_code == 200 and "attachment" in brief.headers["Content-Disposition"]
+    assert all(text in brief.text for text in ("fixture-sar-30", "Awaiting road inspection", "Inspection note recorded"))
+    detail = requests.get(item_url, headers=AUTH, timeout=10).json()
+    assert len(detail["activity"]) == 4
+    assert detail["tasks"][0]["state"] == "done"
+    assert detail["tasks"][1]["state"] == "open"
+    no_evidence = post(base, "agency-ops/handovers", {**draft, "request_id": "no-evidence", "evidence_id": None}, headers=AUTH)
+    assert no_evidence.status_code == 201 and no_evidence.json()["evidence"] is None
 
 
 def candidate(candidate_id, **updates):

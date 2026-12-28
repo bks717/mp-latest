@@ -1402,6 +1402,7 @@
             line-height: 1.4;
         }
     </style>
+    <link rel="stylesheet" href="/agency-ops.css">
 </head>
 <body>
 <div id="app">
@@ -2662,40 +2663,76 @@
                 <div id="livedata-status">Click refresh to load live floods.</div>
                 <div class="history-list" id="livedata-list"></div>
             </section>
-            <!-- Agency Management -->
-            <section id="mgmt-section" class="panel-section">
-                <div class="section-label">Agency Management DB</div>
-                <p class="hint">Manage Inventory, Evacuees, and Personnel.</p>
-                
-                <div style="margin-bottom: 20px;">
-                    <h3>Inventory</h3>
-                    <div class="coord-grid">
-                        <input type="text" id="inv-name" class="field" placeholder="Item Name">
-                        <input type="number" id="inv-qty" class="field" placeholder="Qty">
-                        <input type="text" id="inv-loc" class="field" placeholder="Location">
-                        <button class="btn btn-primary" style="width:auto;" onclick="addInv()">Add</button>
-                    </div>
-                    <div class="history-list" id="inv-list" style="max-height:150px;overflow-y:auto;margin-top:5px;border:1px solid var(--border);padding:4px;border-radius:4px;"></div>
+            <section id="mgmt-section" class="panel-section" aria-label="Agency Operations">
+                <div class="ops-head">
+                    <h2>Agency Operations</h2>
+                    <button id="ops-lock" type="button" class="btn btn-ghost" hidden>Lock</button>
                 </div>
-                <div style="margin-bottom: 20px;">
-                    <h3>Evacuees</h3>
-                    <div class="coord-grid">
-                        <input type="text" id="evac-name" class="field" placeholder="Name">
-                        <input type="number" id="evac-age" class="field" placeholder="Age">
-                        <select id="evac-status" class="field"><option value="safe">Safe</option><option value="missing">Missing</option><option value="evacuated">Evacuated</option></select>
-                        <button class="btn btn-primary" style="width:auto;" onclick="addEvac()">Add</button>
+                <p class="hint">Brief the incoming shift, track assignments, and manage local registers.</p>
+                <form id="ops-connect" class="ops-card">
+                    <label for="ops-token">Operator token</label>
+                    <div class="ops-row">
+                        <input type="password" id="ops-token" class="field" autocomplete="off" required>
+                        <button class="btn btn-primary" type="submit">Unlock</button>
                     </div>
-                    <div class="history-list" id="evac-list" style="max-height:150px;overflow-y:auto;margin-top:5px;border:1px solid var(--border);padding:4px;border-radius:4px;"></div>
-                </div>
-                <div style="margin-bottom: 20px;">
-                    <h3>Personnel</h3>
-                    <div class="coord-grid">
-                        <input type="text" id="pers-name" class="field" placeholder="Name">
-                        <select id="pers-role" class="field"><option value="volunteer">Volunteer</option><option value="medical">Medical</option><option value="rescue">Rescue</option></select>
-                        <select id="pers-status" class="field"><option value="available">Available</option><option value="deployed">Deployed</option></select>
-                        <button class="btn btn-primary" style="width:auto;" onclick="addPers()">Add</button>
+                    <p class="hint">Use the operator token configured for Alert Review.</p>
+                </form>
+                <div id="ops-status" class="status-box" role="status" aria-live="polite"></div>
+                <div id="ops-workspace" hidden>
+                    <nav class="ops-row ops-navigation" aria-label="Agency Operations views">
+                        <button type="button" class="btn btn-ghost" id="ops-show-shifts" aria-pressed="true">Shift handovers</button>
+                        <button type="button" class="btn btn-ghost" id="ops-show-records" aria-pressed="false">Local registers</button>
+                    </nav>
+                    <div id="ops-shifts">
+                        <div class="ops-row">
+                            <label for="ops-shift-list">Saved handovers</label>
+                            <button type="button" id="ops-refresh" class="btn btn-ghost">Refresh</button>
+                        </div>
+                        <select id="ops-shift-list" class="field"></select>
+                        <div id="ops-handover"></div>
+                        <details id="ops-new" class="ops-card" open>
+                            <summary>New shift handover</summary>
+                            <form id="ops-create" class="ops-form">
+                                <label>Incident title<input name="title" class="field" maxlength="100" required></label>
+                                <label>Operational period
+                                    <select name="shift_hours" class="field">
+                                        <option value="4">4 hours</option><option value="8">8 hours</option>
+                                        <option value="12" selected>12 hours</option><option value="24">24 hours</option>
+                                    </select>
+                                </label>
+                                <label>Saved Impact Matrix report
+                                    <select id="ops-evidence" name="evidence_id" class="field" aria-describedby="ops-evidence-preview"></select>
+                                </label>
+                                <div id="ops-evidence-preview" class="hint" aria-live="polite"></div>
+                                <label>Brief for the incoming shift
+                                    <textarea name="briefing" class="field" rows="3" maxlength="1500" placeholder="Situation, unresolved issues, and next update"></textarea>
+                                </label>
+                                <div id="ops-task-drafts"></div>
+                                <div class="ops-row">
+                                    <button type="button" id="ops-add-task" class="btn btn-ghost">Add assignment</button>
+                                    <button type="submit" class="btn btn-primary">Save handover</button>
+                                </div>
+                            </form>
+                        </details>
                     </div>
-                    <div class="history-list" id="pers-list" style="max-height:150px;overflow-y:auto;margin-top:5px;border:1px solid var(--border);padding:4px;border-radius:4px;"></div>
+                    <div id="ops-registers" hidden>
+                        <nav id="ops-register-tabs" class="ops-register-tabs" aria-label="Local registers">
+                            <button type="button" class="btn btn-ghost" data-register="inventory" aria-pressed="true">Inventory</button>
+                            <button type="button" class="btn btn-ghost" data-register="evacuees" aria-pressed="false">Evacuees</button>
+                            <button type="button" class="btn btn-ghost" data-register="personnel" aria-pressed="false">Personnel</button>
+                        </nav>
+                        <p id="ops-register-description" class="hint"></p>
+                        <div id="ops-register-overview" class="ops-register-overview" aria-label="Register totals"></div>
+                        <div class="ops-register-toolbar">
+                            <input id="ops-register-search" type="search" class="field" aria-label="Search records" placeholder="Search records">
+                            <select id="ops-register-filter" class="field" aria-label="Filter by status"></select>
+                            <button id="ops-register-add" type="button" class="btn btn-primary">Add item</button>
+                            <button id="ops-register-refresh" type="button" class="btn btn-ghost">Refresh</button>
+                        </div>
+                        <form id="ops-record-form" class="ops-form ops-card" hidden></form>
+                        <p id="ops-register-count" class="hint" role="status"></p>
+                        <div id="ops-record-list"></div>
+                    </div>
                 </div>
             </section>
             <!-- History -->

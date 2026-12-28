@@ -568,9 +568,19 @@ async function getImpactAssessmentHistory(query = {}) {
     return impactMemoryFallback.slice(0, parseInt(limit, 10));
 }
 
+async function getImpactAssessmentById(id) {
+    if (!/^[a-f0-9]{24}$/.test(id)) return null;
+    if (isConnected && impactCol) {
+        const record = await impactCol.findOne({ _id: new ObjectId(id) });
+        if (record) return record;
+    }
+    return impactMemoryFallback.find(record => String(record._id) === id) || null;
+}
+
 module.exports = {
     saveImpactAssessment,
     getImpactAssessmentHistory,
+    getImpactAssessmentById,
     saveActionPlan,
     getActionPlanHistory,
     initMongo,

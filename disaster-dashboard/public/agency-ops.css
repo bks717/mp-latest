@@ -1,0 +1,56 @@
+#mgmt-section [hidden] { display: none !important; }
+#mgmt-section h2, #mgmt-section h3, #mgmt-section h4 { margin: 0 0 6px; line-height: 1.25; }
+#mgmt-section h2 { font-size: 18px; }
+#mgmt-section h3 { font-size: 15px; }
+#mgmt-section h4 { font-size: 12px; }
+#mgmt-section label { font-size: 12px; color: var(--text-1); }
+#mgmt-section .field { width: 100%; min-width: 0; }
+#mgmt-section textarea { resize: vertical; }
+#mgmt-section .hint { margin: 4px 0 8px; }
+#mgmt-section .ops-head, #mgmt-section .ops-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+#mgmt-section .ops-row { flex-wrap: wrap; }
+#mgmt-section .ops-row .btn, #mgmt-section .ops-head .btn { width: auto; }
+#mgmt-section .ops-row .field { flex: 1 1 145px; }
+#mgmt-section .ops-navigation { justify-content: flex-start; margin: 12px 0; }
+#mgmt-section [aria-pressed="true"] { border-color: #3b82f6; background: #1d4ed8; color: white; }
+#mgmt-section .ops-card, #mgmt-section .ops-evidence-card {
+    margin: 9px 0; padding: 10px; background: var(--bg-2);
+    border: 1px solid var(--border-base); border-radius: var(--radius-sm);
+}
+#mgmt-section .ops-evidence-card { border-left: 2px solid #38bdf8; }
+#mgmt-section .ops-form { display: grid; gap: 8px; }
+#mgmt-section summary { cursor: pointer; padding: 3px 0; font-weight: 600; }
+#mgmt-section details > form { margin-top: 8px; }
+#mgmt-section .ops-task {
+    display: grid; gap: 5px; min-width: 0; margin: 8px 0; padding: 8px;
+    border: 1px solid var(--border-base); border-radius: var(--radius-sm);
+}
+#mgmt-section .ops-task .hint { margin: 0; }
+#mgmt-section .ops-wrap, #mgmt-section .ops-scene { white-space: pre-wrap; overflow-wrap: anywhere; }
+#mgmt-section .ops-scene { font-size: 10px; color: var(--text-2); }
+#mgmt-section .ops-activity { margin: 10px 0; }
+#mgmt-section .ops-activity ol { margin: 5px 0; padding-left: 23px; max-height: 210px; overflow-y: auto; }
+#mgmt-section .ops-activity li { margin-bottom: 5px; font-size: 11px; }
+#mgmt-section .ops-error { color: #fda4af; }
+#mgmt-section .ops-register-tabs, #mgmt-section .ops-register-overview, #mgmt-section .ops-register-toolbar {
+    display: grid; gap: 6px; margin: 8px 0;
+}
+#mgmt-section .ops-register-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#mgmt-section .ops-register-tabs .btn { padding-inline: 3px; }
+#mgmt-section .ops-register-overview { grid-template-columns: repeat(auto-fit, minmax(78px, 1fr)); }
+#mgmt-section .ops-register-toolbar { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+#mgmt-section .ops-register-stat {
+    min-width: 0; padding: 6px; color: var(--text-1); background: var(--bg-2);
+    text-align: left; border: 1px solid var(--border-base); border-radius: var(--radius-sm); cursor: pointer;
+}
+#mgmt-section .ops-register-stat strong { display: block; color: var(--text-0); font-size: 17px; }
+#mgmt-section .ops-register-stat span { display: block; font-size: 10px; overflow-wrap: anywhere; }
+#mgmt-section .ops-register-record { display: grid; gap: 5px; margin-block: 6px; }
+#mgmt-section .ops-register-record .ops-row { justify-content: flex-start; }
+#mgmt-section .ops-register-record .hint { margin: 0; }
+#mgmt-section .ops-register-record[data-priority="true"] { border-left: 2px solid #f59e0b; }
+#mgmt-section .ops-register-empty { padding: 12px; }
+#mgmt-section .ops-register-movements { max-height: 205px; overflow-y: auto; margin: 0; padding-left: 20px; }
+#mgmt-section .ops-register-movements li { margin: 5px 0; }

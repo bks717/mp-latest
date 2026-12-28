@@ -253,3 +253,4 @@ router.post('/cap/export', async (req, res) => {
 });
 
 module.exports = router;
+module.exports.requireOperator = requireOperator;

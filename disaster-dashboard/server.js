@@ -873,16 +873,7 @@ app.post('/api/dispatch-shelter', (req, res) => {
 
 // ── Agency Management Endpoints ───────────────────────────────────────────────
 
-app.get('/api/inventory', (req, res) => res.json(mgmt.listInventory()));
-app.post('/api/inventory', (req, res) => res.json({ id: mgmt.addInventory(req.body) }));
-app.delete('/api/inventory/:id', (req, res) => res.json({ success: mgmt.removeInventory(req.params.id) }));
-
-app.get('/api/evacuees', (req, res) => res.json(mgmt.listEvacuees()));
-app.post('/api/evacuees', (req, res) => res.json({ id: mgmt.addEvacuee(req.body) }));
-app.delete('/api/evacuees/:id', (req, res) => res.json({ success: mgmt.removeEvacuee(req.params.id) }));
-
-app.get('/api/personnel', (req, res) => res.json(mgmt.listPersonnel()));
-app.post('/api/personnel', (req, res) => res.json({ id: mgmt.addPersonnel(req.body) }));
+app.use(require('./agency-ops'));
 // ── Progressive Scan & Provenance Audit Endpoints ─────────────────────────
 app.post('/api/scan/start', (req, res) => {
     try {
