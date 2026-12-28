@@ -117,6 +117,10 @@ app.post('/api/unified-prediction', async (req, res) => {
             return res.status(400).json({ error: 'Enter valid latitude and longitude, a radius from above 0 to 50 km, and a boolean SAR option.' });
         }
 
+        const gaugeRequest = nearbyUsgsDischarge(latitude, longitude, new Date()).then(
+            observation => ({status: observation ? 'available' : 'no_recent_nearby_observation', observation}),
+            () => ({status: 'unavailable', observation: null}),
+        );
         const aiResponse = await axios.post(
             AI_API_URL + '/unified-prediction',
             {
@@ -131,6 +135,7 @@ app.post('/api/unified-prediction', async (req, res) => {
         const data = aiResponse.data;
         if (res.destroyed) return;
         if (data.status === 'success') {
+            data.gauge_evidence = await gaugeRequest;
             // Save complete prediction snapshot to MongoDB
             const savedDoc = await predictionStore.savePrediction({
                 report_version: data.report_version,
@@ -146,6 +151,7 @@ app.post('/api/unified-prediction', async (req, res) => {
                 model_metadata: data.model_metadata,
                 data_sources: data.data_sources,
                 rainfall_comparison: data.rainfall_comparison,
+                gauge_evidence: data.gauge_evidence,
                 geojson: data.geojson,
             });
 

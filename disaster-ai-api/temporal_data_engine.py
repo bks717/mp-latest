@@ -13,6 +13,7 @@ Data Sources (all free, open-access, no API keys required):
 import math
 import logging
 import requests
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from statistics import mean
 from typing import Dict, List, Any, Optional, Tuple
@@ -238,30 +239,32 @@ class TemporalDataEngine:
 
     def fetch_predict_rainfall_comparison(self, lat, lon, reference):
         """Align both providers' preceding-hour totals to the screening run's UTC window."""
-        models = {"ecmwf_ifs025": "ECMWF IFS", "gfs_seamless": "NOAA GFS"}
         start = datetime.fromisoformat(reference)
-        endpoints = [start + timedelta(hours=hour) for hour in range(73)]
+        endpoints = [(start + timedelta(hours=hour)).strftime("%Y-%m-%dT%H:%M") for hour in range(73)]
         params = {"latitude": lat, "longitude": lon, "hourly": "precipitation", "timezone": "GMT",
-                  "models": ",".join(models), "start_hour": endpoints[0].strftime("%Y-%m-%dT%H:%M"),
-                  "end_hour": endpoints[-1].strftime("%Y-%m-%dT%H:%M")}
-        comparisons = {}
-        try:
-            response = self.session.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=6)
-            response.raise_for_status()
-            data = response.json()
-            hourly = data.get("hourly", {})
-            times = hourly.get("time", [])
-            if data.get("utc_offset_seconds") != 0 or times != [time.strftime("%Y-%m-%dT%H:%M") for time in endpoints]:
-                return comparisons
-            for identifier, label in models.items():
-                field = f"precipitation_{identifier}"
-                values = hourly.get(field, [])[1:]
-                metric = data.get("hourly_units", {}).get(field) == "mm"
-                if metric and len(values) == 72 and all(type(value) in (int, float) and math.isfinite(value) and value >= 0 for value in values):
-                    comparisons[label] = values
-        except (requests.RequestException, ValueError, TypeError, AttributeError):
-            logger.info("Predict rainfall comparison unavailable", exc_info=True)
-        return comparisons
+                  "start_hour": endpoints[0], "end_hour": endpoints[-1]}
+        models = (("ECMWF IFS", "ecmwf_ifs025", "forecast"), ("NOAA GFS", "gfs_seamless", "gfs"))
+
+        def fetch(model):
+            label, identifier, path = model
+            try:
+                response = requests.get(
+                    f"https://api.open-meteo.com/v1/{path}", params={**params, "models": identifier}, timeout=6,
+                )
+                response.raise_for_status()
+                data = response.json()
+                hourly = data.get("hourly", {})
+                values = hourly.get("precipitation", [])[1:]
+                if (data.get("utc_offset_seconds") == 0 and hourly.get("time") == endpoints
+                        and data.get("hourly_units", {}).get("precipitation") == "mm" and len(values) == 72
+                        and all(type(value) in (int, float) and math.isfinite(value) and value >= 0 for value in values)):
+                    return label, values
+            except (requests.RequestException, ValueError, TypeError, AttributeError):
+                logger.info("Predict rainfall comparison unavailable for %s", label)
+            return label, None
+
+        with ThreadPoolExecutor(max_workers=len(models)) as pool:
+            return {label: values for label, values in pool.map(fetch, models) if values is not None}
 
     def _fetch_glofas_discharge(self, lat: float, lon: float, *, predict_scope=False) -> Tuple[Dict[str, Any], Optional[str]]:
         url = (

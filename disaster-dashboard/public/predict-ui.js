@@ -14,6 +14,10 @@ const predictUtc = value => {
     const time = Date.parse(value);
     return Number.isFinite(time) ? new Date(time).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'Unavailable';
 };
+const predictRainModels = [
+    {name: 'ECMWF IFS', color: '#fbbf24'},
+    {name: 'NOAA GFS', color: '#fb7185'},
+];
 
 function predictNode(tag, text) {
     const node = document.createElement(tag);
@@ -154,7 +158,7 @@ async function runUnifiedPrediction() {
     }
 }
 
-function renderUnifiedResults(data) {
+function renderUnifiedResults(data, historical = false) {
     currentPredictionData = data;
     const prediction = data.prediction;
     const timeline = prediction.risk_timeline;
@@ -183,6 +187,12 @@ function renderUnifiedResults(data) {
             type: 'line',
             data: {labels: timeline.map(item => `T+${item.hours}h`), datasets: [
                 {label: 'Screening index', data: timeline.map(item => item.risk_score), borderColor: '#2dd4bf', yAxisID: 'y'},
+                ...predictRainModels.flatMap(({name, color}) => {
+                    const scenarios = new Map(data.rainfall_comparison?.horizons?.map(row => [row.hours, row.models[name]?.risk_score]));
+                    if (!scenarios.size || ![...scenarios.values()].some(Number.isFinite)) return [];
+                    return [{label: name, data: timeline.map(item => scenarios.get(item.hours) ?? null),
+                        borderColor: color, borderDash: [4, 3], borderWidth: 1.5, pointRadius: 2, yAxisID: 'y'}];
+                }),
                 {label: 'Forecast precipitation (mm)', data: timeline.map(item => item.forecast_rainfall_mm), type: 'bar', backgroundColor: '#2563eb', yAxisID: 'rain'},
             ]},
             options: {responsive: true, maintainAspectRatio: false, scales: {y: {min:0, max:100}, rain: {position:'right', beginAtZero:true}}},
@@ -191,21 +201,77 @@ function renderUnifiedResults(data) {
     const explain = predictEl('res-explainability-list');
     explain.replaceChildren(...(data.explainability || []).map(driver =>
         predictNode('li', `${driver.factor} · ${driver.points} of the 92 raw component points at peak`)));
-    predictText('sar-evidence-badge', (sar.status || 'Unavailable').replaceAll('_', ' '));
-    predictText('sar-evidence-details', [sar.message, sar.scene_id, sar.acquisition_time ? `Captured ${predictUtc(sar.acquisition_time)}` : ''].filter(Boolean).join(' · '));
-    predictText('predict-impact-status', ({
+    const stale = sar.status === 'STALE';
+    const aged = historical && sar.status === 'AVAILABLE' && Date.now() - Date.parse(sar.acquisition_time) > 48 * 3600000;
+    predictText('sar-evidence-badge', aged ? 'DATED' : (sar.status || 'Unavailable').replaceAll('_', ' '));
+    const archive = stale ? sar.archived_footprint
+        : aged ? {features: sar.features, area_km2: spatial.estimated_affected_area_km2} : null;
+    const datedDetections = archive?.features || [];
+    const capture = sar.acquisition_time ? `Captured ${predictUtc(sar.acquisition_time)}` : '';
+    predictText('sar-evidence-details', [sar.message, capture].filter(Boolean).join(' · '));
+    const metadata = predictEl('predict-sar-metadata');
+    metadata.replaceChildren();
+    if (sar.scene_id) {
+        const details = predictNode('details');
+        details.append(predictNode('summary', 'Satellite scene ID'), predictNode('div', sar.scene_id));
+        metadata.append(details);
+    }
+    predictEl('predict-sar-action').hidden = !stale && !predictTimelineFootprint(data);
+    predictText('predict-open-spread', datedDetections.length ? 'Explore dated footprint in 72h Timeline'
+        : stale ? 'Open SAR Radar at this location' : 'Explore this footprint in 72h Timeline');
+    predictEl('predict-sar-stats').hidden = sar.status !== 'AVAILABLE' || aged;
+    const gauge = data.gauge_evidence?.observation;
+    predictText('predict-gauge-evidence', gauge
+        ? `${gauge.station_id} · ${predictNumber(gauge.discharge_m3s)} m³/s at ${predictUtc(gauge.observed_at_utc)} · ${predictNumber(gauge.distance_km)} km away · ${gauge.provisional ? 'Provisional' : 'Approved'} USGS observation. Nearby gauge readings are shown separately from the modeled river cell used in the index.`
+        : data.gauge_evidence?.status === 'unavailable' ? 'The USGS observation service was unavailable for this assessment.'
+        : data.gauge_evidence ? 'No recent USGS observation within 10 km for this assessment.'
+        : 'Gauge observations were not recorded for this saved assessment.');
+    const spatialDescription = ({
         ASSESSED: 'Mapped asset overlaps with SAR detections. Consult Impact Matrix for an impact report.',
         WAITING: 'Awaiting SAR evidence.',
         AWAITING_SAR_EVIDENCE: 'Mapped asset overlap requires recent SAR evidence.',
         NO_SAR_DETECTIONS: 'No potential inundation detected by the selected scene.',
         MAPPED_ASSETS_UNAVAILABLE: 'SAR is available. The mapped asset inventory is unavailable.',
-    })[spatial.status] || 'Mapped exposure unavailable.');
+    })[spatial.status];
+    predictText('predict-impact-status', stale || aged
+        ? datedDetections.length
+            ? `Amber outlines show ${datedDetections.length} potential inundation zones from the dated capture · ${predictNumber(archive.area_km2)} km². Current inundation and asset overlaps are unavailable.`
+            : archive ? 'No potential inundation was detected in this dated capture. Current inundation and asset overlaps are unavailable.'
+            : 'The dated footprint could not be loaded. Current inundation and asset overlaps are unavailable.'
+        : spatialDescription || 'Mapped exposure unavailable.');
     predictText('res-stat-area', spatial.estimated_affected_area_km2 == null ? 'Unavailable' : `${predictNumber(spatial.estimated_affected_area_km2)} km²`);
     predictText('res-stat-roads', predictNumber(spatial.affected_roads_count));
     predictText('predict-stat-buildings', predictNumber(spatial.mapped_building_overlaps));
     predictText('predict-stat-facilities', predictNumber(spatial.mapped_facility_overlaps));
     renderPredictSources(data.data_sources);
-    plotPredictFeatures(data.geojson);
+    plotPredictFeatures(stale || aged ? {type: 'FeatureCollection', features: datedDetections} : data.geojson,
+        datedDetections.length ? sar.acquisition_time : null);
+}
+
+function predictTimelineFootprint(data) {
+    const sar = data?.satellite_evidence;
+    const age = Date.now() - Date.parse(sar?.acquisition_time);
+    if (!Number.isFinite(age) || age < 0 || !sar.bbox) return null;
+    const archived = sar.status === 'STALE' || age > 48 * 3600000;
+    const features = sar.status === 'STALE' ? sar.archived_footprint?.features : sar.status === 'AVAILABLE' ? sar.features : null;
+    return features?.length ? {features, bbox: sar.bbox, sarAcquiredAt: sar.acquisition_time, archived} : null;
+}
+
+function openPredictSpread() {
+    const scan = predictTimelineFootprint(currentPredictionData);
+    if (!scan) {
+        if (currentPredictionData?.satellite_evidence?.acquisition_time && predictTarget) {
+            const {lat, lng} = predictTarget;
+            setTarget(lat, lng, true);
+            predictEl('inputLat').value = String(lat);
+            predictEl('inputLng').value = String(lng);
+            switchTab('live');
+        }
+        return;
+    }
+    timelinePredictScan = scan;
+    switchTab('forecast');
+    runForecast();
 }
 
 function highlightPredictHorizon(timeline, index) {
@@ -215,7 +281,7 @@ function highlightPredictHorizon(timeline, index) {
     badge.textContent = item.severity;
     badge.className = 'predict-badge ' + ({LOW:'badge-normal', MODERATE:'badge-moderate', HIGH:'badge-high', SEVERE:'badge-critical'})[item.severity];
     predictText('res-risk-score-val', `${item.risk_score} / 100`);
-    predictText('predict-selected-horizon', `T+${item.hours}h · ${predictUtc(item.timestamp)} · Flow ${predictNumber(item.river_discharge_m3s)} m³/s · Forecast precipitation ${predictNumber(item.forecast_rainfall_mm)} mm`);
+    predictText('predict-selected-horizon', `T+${item.hours}h · ${predictUtc(item.timestamp)} · Modeled flow ${predictNumber(item.river_discharge_m3s)} m³/s · Forecast precipitation ${predictNumber(item.forecast_rainfall_mm)} mm`);
     renderPredictRainfallComparison(item.hours);
     [...predictEl('horizon-pills-wrap').children].forEach((button, i) => {
         button.setAttribute('aria-pressed', String(index === i));
@@ -232,14 +298,19 @@ function renderPredictRainfallComparison(hour) {
         predictText('predict-rainfall-comparison-status', comparison ? 'Rain forecast comparison unavailable for this run.' : 'This saved report predates the rain forecast comparison.');
         return;
     }
-    const horizon = hour || 72;
-    const row = comparison.horizons.find(item => item.hours === horizon);
-    predictText('predict-rainfall-comparison-status', `T+${horizon}h · Only precipitation varies between these screening scenarios. Both are retrieved through Open-Meteo.`);
-    for (const model of ['ECMWF IFS', 'NOAA GFS']) {
-        const values = row?.models[model];
+    const forecastHour = hour || 72;
+    const row = comparison.horizons.find(item => item.hours === forecastHour);
+    const scores = Object.values(row?.models ?? {}).map(model => model.risk_score);
+    const range = scores.length > 1 ? ` · Scenario index range ${Math.min(...scores)}–${Math.max(...scores)}/100`
+        : ' · One model available';
+    predictText('predict-rainfall-comparison-status', `T+${forecastHour}h outlook${range}. Only precipitation varies. Both forecasts come through Open-Meteo.`);
+    for (const {name, color} of predictRainModels) {
+        const values = row?.models[name];
         const display = values ? `${predictNumber(values.precipitation_mm)} mm · index ${predictNumber(values.risk_score)}/100` : 'Unavailable';
-        const line = predictNode('p', `${model} · ${display}`);
+        const line = predictNode('p', `${name} · ${display}`);
         line.className = 'hint';
+        line.style.borderLeft = `2px solid ${color}`;
+        line.style.paddingLeft = '8px';
         panel.append(line);
     }
 }
@@ -256,16 +327,18 @@ function renderPredictSources(sources = {}) {
     ].map(text => predictNode('li', text)));
 }
 
-function plotPredictFeatures(geojson) {
+function plotPredictFeatures(geojson, archivedAt = null) {
     clearPredictLayers();
     if (!geojson?.features?.length) return;
     initPredictLayers();
     L.geoJSON(geojson, {
-        style: feature => ({color: feature.properties?.layer === 'affected_road' ? '#f59e0b' : '#38bdf8', weight: 2, fillOpacity: 0.35}),
+        style: feature => archivedAt ? {color: '#fbbf24', weight: 2, dashArray: '5,3', fillOpacity: 0.2}
+            : {color: feature.properties?.layer === 'affected_road' ? '#f59e0b' : '#38bdf8', weight: 2, fillOpacity: 0.35},
         pointToLayer: (_feature, coords) => L.circleMarker(coords, {radius: 6, color: '#f59e0b'}),
         onEachFeature(feature, layer) {
             const props = feature.properties || {};
-            const text = props.layer === 'affected_road' ? `${props.road_name} · mapped segment overlapping SAR · ${props.overlap_km} km`
+            const text = archivedAt ? `Dated Sentinel‑1 detection · captured ${predictUtc(archivedAt)} · ${props.area_km2 ?? 'Unavailable'} km²`
+                : props.layer === 'affected_road' ? `${props.road_name} · mapped segment overlapping SAR · ${props.overlap_km} km`
                 : props.layer === 'vulnerable_infra' ? `${props.name} · mapped facility overlapping SAR`
                 : `Sentinel‑1 potential inundation · ${props.area_km2 ?? 'Unavailable'} km²`;
             layer.bindPopup(predictNode('div', text));
@@ -318,7 +391,7 @@ async function replayPrediction(id) {
         predictEl('predictRadius').value = String(doc.location.radius_km);
         if (!predictEl('predictRadius').value) predictEl('predictRadius').value = '5';
         predictEl('includeSarCheck').checked = doc.satellite_evidence?.status !== 'NOT_REQUESTED';
-        renderUnifiedResults({...doc, factors: doc.conditions_snapshot});
+        renderUnifiedResults({...doc, factors: doc.conditions_snapshot}, true);
         predictText('predict-status', `Historical assessment · generated ${predictUtc(doc.timestamp)}`);
         fetchMongoHistory(lat, lng);
     } catch (error) {

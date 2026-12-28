@@ -7,7 +7,7 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <script src="predict-ui.js"></script>
+    <script src="predict-ui.js?v=dated-sar"></script>
     <script src="global-prediction-ui.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -1501,15 +1501,25 @@
                         <p id="predict-rainfall-comparison-status" class="hint" role="status"></p>
                         <div id="predict-rainfall-comparison"></div>
                     </details>
+                    <details class="predict-card">
+                        <summary>Nearby river gauge observation</summary>
+                        <p id="predict-gauge-evidence" class="hint"></p>
+                    </details>
                     <div class="predict-card">
                         <div class="section-label">Sentinel‑1 evidence <span id="sar-evidence-badge" class="chip"></span></div>
-                        <p id="sar-evidence-details" class="hint"></p>
+                        <p id="sar-evidence-details" class="hint" style="overflow-wrap:anywhere"></p>
+                        <div id="predict-sar-metadata" class="hint" style="overflow-wrap:anywhere"></div>
+                        <div id="predict-sar-action" hidden>
+                            <button id="predict-open-spread" type="button" class="btn btn-ghost" onclick="openPredictSpread()">Explore this footprint in 72h Timeline</button>
+                        </div>
                         <p id="predict-impact-status" class="hint" role="status"></p>
-                        <div class="summary-stats" style="grid-template-columns:repeat(2,1fr);">
-                            <div class="stat"><span class="num" id="res-stat-area"></span><div class="cap">Potential inundation</div></div>
-                            <div class="stat"><span class="num" id="res-stat-roads"></span><div class="cap">Mapped roads overlapping</div></div>
-                            <div class="stat"><span class="num" id="predict-stat-buildings"></span><div class="cap">Mapped buildings overlapping</div></div>
-                            <div class="stat"><span class="num" id="predict-stat-facilities"></span><div class="cap">Mapped facilities overlapping</div></div>
+                        <div id="predict-sar-stats" hidden>
+                            <div class="summary-stats" style="grid-template-columns:repeat(2,1fr);">
+                                <div class="stat"><span class="num" id="res-stat-area"></span><div class="cap">Potential inundation</div></div>
+                                <div class="stat"><span class="num" id="res-stat-roads"></span><div class="cap">Mapped roads overlapping</div></div>
+                                <div class="stat"><span class="num" id="predict-stat-buildings"></span><div class="cap">Mapped buildings overlapping</div></div>
+                                <div class="stat"><span class="num" id="predict-stat-facilities"></span><div class="cap">Mapped facilities overlapping</div></div>
+                            </div>
                         </div>
                     </div>
                     <details class="predict-card"><summary>Data sources and timestamps</summary>
@@ -1918,6 +1928,8 @@
                     <div class="loader-text" id="forecast-loader-text">Checking weather, elevation, and permanent water…</div>
                 </div>
                 <div class="status-box" id="forecast-status" role="status">Run a scan with inundation detections, then click Generate Forecast.</div>
+                <p id="forecast-scan-source" class="hint"></p>
+                <button id="forecast-use-sar" type="button" class="btn btn-ghost" onclick="useLatestTimelineSar()" hidden>Use latest SAR Radar scan</button>
                 <!-- Timeline Slider -->
                 <div id="forecast-timeline" style="display: none; margin-top: 16px;">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
@@ -1931,13 +1943,13 @@
                         <span id="timelineLabel" style="font-size: 11px; color: var(--text-1); min-width: 40px; text-align: right;"></span>
                     </div>
                     <div class="breakdown" id="forecast-breakdown"></div>
+                    <label for="forecastScenario" class="hint">Map scenario</label>
+                    <select id="forecastScenario" class="field" style="width:100%" onchange="updateTimeline(document.getElementById('timelineSlider').value)"></select>
                 </div>
                 <!-- Forecast Legend -->
                 <div id="forecast-legend" style="display: none; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);">
                     <div class="legend-row"><span class="legend-swatch" style="background:#f59e0b;"></span>Original scan outline</div>
-                    <div class="legend-row"><span class="legend-swatch" style="background:#38bdf8;"></span>Projected inundation</div>
-                    <div class="legend-row"><span class="legend-swatch" style="background:#2dd4bf;"></span>Possible new inundation</div>
-                    <div class="legend-row"><span class="legend-swatch" style="background:#c084fc;"></span>Possible recession within the scan</div>
+                    <div id="forecast-legend-colors"></div>
                     <p class="hint">Rainfall and drainage scenario using 30 m elevation and permanent-water references. It uses modeled soil moisture and assumed drainage, with no river-stage, tide, or flood-depth simulation.</p>
                 </div>
             </section>
@@ -2302,7 +2314,7 @@
                 <div class="history-list" id="history-list"></div>
             </section>
             <!-- Shared summary card (lives under scan tabs) -->
-            <div id="summary-card">
+            <div id="summary-card" style="display:none">
                 <div class="summary-banner">
                     <span class="label">Detection Result</span>
                     <span class="sev-pill sev-none-bg" id="sum-severity">None</span>
@@ -2550,10 +2562,11 @@ function switchTab(id) {
     
     if (id === 'global')   { if(typeof initGlobalPredictionWorkspace === 'function') initGlobalPredictionWorkspace(); }
     if (id === 'predict')  { if(typeof initPredictLayers === 'function') initPredictLayers(); }
-    if (id === 'forecast' && forecastData && lastFloodData !== forecastInput) {
+    if (id === 'forecast' && forecastData && currentTimelineScan() !== forecastInput) {
         resetForecastDisplay();
         document.getElementById('forecast-status').textContent = 'The scan changed. Generate a forecast for the new scan.';
     }
+    if (id === 'forecast') updateTimelineScanSource();
     syncForecastLayers(id === 'forecast');
     if (id === 'history')  { loadHistory(); }
     if (id === 'mgmt')     { if(typeof loadMgmt === 'function') loadMgmt(); }
@@ -4071,11 +4084,34 @@ function formatForecastUtc(value) {
 }
 
 let forecastInput = null;
+let timelinePredictScan = null;
+const timelineModelNames = {ecmwf: 'ECMWF IFS', noaa: 'NOAA GFS'};
+
+function currentTimelineScan() {
+    return timelinePredictScan || lastFloodData;
+}
+
+function updateTimelineScanSource() {
+    const scan = currentTimelineScan();
+    document.getElementById('forecast-use-sar').hidden = !timelinePredictScan;
+    const label = timelinePredictScan
+        ? (scan.archived ? 'Dated Predict Sentinel‑1 footprint' : 'Predict Sentinel‑1 footprint')
+        : 'Latest scan in this session';
+    const location = scan?.bbox ? ` · ${((scan.bbox[1] + scan.bbox[3]) / 2).toFixed(4)}°, ${((scan.bbox[0] + scan.bbox[2]) / 2).toFixed(4)}°` : '';
+    document.getElementById('forecast-scan-source').textContent = scan?.features?.length ? label + location : '';
+}
+
+function useLatestTimelineSar() {
+    timelinePredictScan = null;
+    resetForecastDisplay();
+    updateTimelineScanSource();
+    document.getElementById('forecast-status').textContent = 'Generate a forecast from the latest scan in this session.';
+}
 
 async function runForecast() {
     resetForecastDisplay();
     const status = document.getElementById('forecast-status');
-    const scan = lastFloodData;
+    const scan = currentTimelineScan();
     if (!scan?.features?.length) {
         status.textContent = 'Run a scan that detects potential inundation before generating a forecast.';
         return;
@@ -4094,7 +4130,7 @@ async function runForecast() {
             body: safeJson({flood_polygons: scan.features, bbox: scan.bbox || getBboxFromFeatures(scan.features), horizons, terrain_screening: true}),
         });
         const data = await res.json();
-        if (scan !== lastFloodData) throw new Error('The scan changed. Generate a forecast for the new scan.');
+        if (scan !== currentTimelineScan()) return;
         if (!res.ok || data.error) throw new Error(data.error || 'Forecast inputs are unavailable.');
         const forecasts = Object.values(data.forecasts || {});
         if (data.model_type !== 'terrain_screened_rainfall_scenario' ||
@@ -4107,6 +4143,7 @@ async function runForecast() {
         const input = scan.sarAcquiredAt ? ` · SAR captured ${formatForecastUtc(scan.sarAcquiredAt)}` : '';
         status.textContent = `Scenario through T+${Math.max(...horizons)}h · starts ${formatForecastUtc(data.reference_time_utc)}${input}`;
     } catch (error) {
+        if (scan !== currentTimelineScan()) return;
         resetForecastDisplay();
         status.textContent = error.message;
     } finally {
@@ -4119,6 +4156,13 @@ function renderForecastResults(data) {
     const keys = getSortedHorizonKeys(data.forecasts);
     document.getElementById('forecast-timeline').style.display = 'block';
     document.getElementById('forecast-legend').style.display = 'block';
+    const alternate = data.alternate_precipitation_driver;
+    const selector = document.getElementById('forecastScenario');
+    selector.replaceChildren();
+    if (alternate) selector.add(new Option('Compare model footprints', 'compare'));
+    selector.add(new Option(timelineModelNames[data.precipitation_driver], 'primary'));
+    if (alternate) selector.add(new Option(timelineModelNames[alternate], 'alternate'));
+    selector.disabled = !alternate;
     const slider = document.getElementById('timelineSlider');
     slider.min = 0;
     slider.max = keys.length - 1;
@@ -4130,7 +4174,7 @@ function renderForecastResults(data) {
 
 function updateTimeline(index, fit = false) {
     if (!forecastData) return;
-    if (lastFloodData !== forecastInput) {
+    if (currentTimelineScan() !== forecastInput) {
         resetForecastDisplay();
         document.getElementById('forecast-status').textContent = 'The scan changed. Generate a forecast for the new scan.';
         return;
@@ -4145,16 +4189,30 @@ function updateTimeline(index, fit = false) {
     const details = document.getElementById('forecast-breakdown');
     details.replaceChildren();
     const comparison = horizon.precipitation_models_mm || {};
+    const selection = document.getElementById('forecastScenario').value;
+    const comparing = selection === 'compare' && horizon.agreement;
+    const selected = selection === 'alternate' ? horizon.alternate : horizon;
+    const model = selection === 'alternate' ? forecastData.alternate_precipitation_driver : forecastData.precipitation_driver;
+    const area = unit => `${unit} km²`;
+    const gauge = forecastData.river_stage_context;
+    const stage = gauge?.forecast_stage_ft?.[horizon.horizon_hours];
     for (const line of [
-        `Scenario driven by ${forecastData.weather_source}`,
         `Precipitation to this horizon · ECMWF ${comparison.ecmwf == null ? 'unavailable' : `${comparison.ecmwf} mm`} · NOAA ${comparison.noaa == null ? 'unavailable' : `${comparison.noaa} mm`}`,
         `Modeled surface soil moisture · ${forecastData.soil_moisture_m3m3} m³/m³`,
+        gauge?.observed_stage_ft != null ? `USGS ${gauge.station} · ${gauge.observed_stage_ft} ft observed ${formatForecastUtc(gauge.observed_at)}${gauge.approval === 'Provisional' ? ' · provisional' : ''}` : '',
+        gauge?.station ? (stage == null ? 'NOAA river stage unavailable for this horizon.'
+            : `NOAA river stage at T+${horizon.horizon_hours}h · ${stage} ft · issued ${formatForecastUtc(gauge.forecast_issued_at)}`) : '',
+        gauge?.station ? 'River stages are shown alongside the rainfall-driven map.' : '',
         `Scan baseline on the ${forecastData.grid_resolution_m} m grid · ${forecastData.base_area_km2} km²`,
-        `Projected footprint · ${horizon.projected_area_km2} km²`,
-        `Possible new inundation · ${horizon.expansion_area_km2} km² · Possible recession · ${horizon.recession_area_km2} km²`,
-        horizon.projected_area_km2 === 0 ? 'No inundation persists in this rainfall and drainage scenario.' : '',
+        comparing ? `Projected area · ECMWF ${area(horizon.projected_area_km2)} · NOAA ${area(horizon.alternate.projected_area_km2)}`
+            : `${timelineModelNames[model]} projected footprint · ${area(selected.projected_area_km2)}`,
+        comparing ? `Both project inundation over ${area(comparing.shared_area_km2)} · Footprints differ over ${area(comparing.disagreement_area_km2)}`
+            : `Possible new inundation · ${area(selected.expansion_area_km2)} · Possible recession · ${area(selected.recession_area_km2)}`,
+        comparing ? `Both project recession over ${area(comparing.shared_recession_km2)} of the scan baseline.` : '',
+        !horizon.alternate ? 'One rain forecast available. A footprint comparison could not be made.' : '',
         forecastData.excluded_scan_grid_km2 > 0 ? `${forecastData.excluded_scan_grid_km2} km² of scan cells excluded by land, permanent-water, or elevation screening.` : '',
-        horizon.clipped_to_analysis_area ? 'Projected inundation reaches the analysis boundary.' : '',
+        (comparing ? horizon.clipped_to_analysis_area || horizon.alternate.clipped_to_analysis_area : selected.clipped_to_analysis_area)
+            ? 'Projected inundation reaches the analysis boundary.' : '',
         `${forecastData.terrain_source} · ${forecastData.land_cover_source}`,
     ]) {
         if (!line) continue;
@@ -4162,20 +4220,35 @@ function updateTimeline(index, fit = false) {
         row.textContent = line;
         details.appendChild(row);
     }
-    drawForecastHorizon(horizon, label, fit);
+    const layers = comparing ? [
+        [comparing.shared_geometry, '#38bdf8', 'Both project inundation'],
+        [comparing.primary_only_geometry, '#2dd4bf', 'ECMWF-only footprint'],
+        [comparing.alternate_only_geometry, '#fb7185', 'NOAA-only footprint'],
+        [comparing.shared_recession_geometry, '#c084fc', 'Both project recession'],
+    ] : [
+        [selected.extent_geometry, '#38bdf8', 'Projected inundation'],
+        [selected.expansion_geometry, '#2dd4bf', 'Possible new inundation'],
+        [selected.recession_geometry, '#c084fc', 'Possible recession'],
+    ];
+    drawForecastHorizon(layers, label, fit);
 }
 
-function drawForecastHorizon(horizon, label, fit) {
+function drawForecastHorizon(layers, label, fit) {
     if (forecastLayer) map.removeLayer(forecastLayer);
     forecastLayer = L.featureGroup();
-    for (const [geometry, color, name, area] of [
-        [horizon.extent_geometry, '#38bdf8', 'Projected inundation', horizon.projected_area_km2],
-        [horizon.expansion_geometry, '#2dd4bf', 'Possible new inundation', horizon.expansion_area_km2],
-        [horizon.recession_geometry, '#c084fc', 'Possible recession', horizon.recession_area_km2],
-    ]) {
+    const legend = document.getElementById('forecast-legend-colors');
+    legend.replaceChildren();
+    for (const [geometry, color, name] of layers) {
+        const row = document.createElement('div');
+        row.className = 'legend-row';
+        const swatch = document.createElement('span');
+        swatch.className = 'legend-swatch';
+        swatch.style.background = color;
+        row.append(swatch, name);
+        legend.appendChild(row);
         if (!geometry) continue;
         const popup = document.createElement('div');
-        popup.textContent = `${name} · ${label} · ${area} km²`;
+        popup.textContent = `${name} · ${label}`;
         L.geoJSON(geometry, {
             style: {color, weight: 1.5, fillOpacity: 0.43},
         }).bindPopup(popup).addTo(forecastLayer);

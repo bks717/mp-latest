@@ -17,6 +17,7 @@ from typing import Dict, List, Optional, Tuple
 import logging
 from datetime import datetime, timedelta, timezone
 from terrain_spread import TerrainUnavailable, build_scenario
+from skagit_stage import live_stage
 
 logger = logging.getLogger(__name__)
 
@@ -376,7 +377,7 @@ class HeuristicForecastService:
         rain_url = f"{weather}&hourly=precipitation&forecast_hours={hours + 1}"
         sources = {
             "ecmwf": f"{rain_url}&models=ecmwf_ifs025",
-            "noaa": f"{rain_url}&models=gfs_seamless",
+            "noaa": f"{rain_url if point_elevation else rain_url.replace('/v1/forecast?', '/v1/gfs?')}&models=gfs_seamless",
             "soil": f"{weather}&current=soil_moisture_0_to_1cm",
         }
         if point_elevation:
@@ -427,13 +428,20 @@ class HeuristicForecastService:
             lat, lon, max(horizons), point_elevation=False,
         )
         driver = "ecmwf" if "ecmwf" in precipitation else "noaa"
+        alternate = "noaa" if len(precipitation) == 2 else None
         unavailable = {"status": "unavailable", "bbox": bbox, "forecasts": {}}
         if not precipitation or soil is None or not 0 <= soil <= 1:
             return {**unavailable, "error": "Current soil moisture or a complete hourly precipitation forecast is unavailable."}
-        try:
-            results, coverage = build_scenario(flood_gdf.geometry, bbox, precipitation[driver], soil, horizons)
-        except TerrainUnavailable as exc:
-            return {**unavailable, "error": str(exc)}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            gauge = pool.submit(live_stage, bbox, reference, retrieved_at, horizons)
+            try:
+                results, coverage = build_scenario(
+                    flood_gdf.geometry, bbox, precipitation[driver], soil, horizons,
+                    alternate_rainfall=precipitation.get(alternate),
+                )
+            except TerrainUnavailable as exc:
+                return {**unavailable, "error": str(exc)}
+            gauge_context = gauge.result()
         forecasts = {}
         for hour, result in results.items():
             forecasts[f"t_plus_{hour}h"] = {
@@ -454,6 +462,8 @@ class HeuristicForecastService:
             "soil_moisture_m3m3": round(soil, 3),
             "weather_source": "ECMWF IFS via Open-Meteo" if driver == "ecmwf" else "NOAA GFS via Open-Meteo",
             "precipitation_driver": driver,
+            "alternate_precipitation_driver": alternate,
+            "river_stage_context": gauge_context,
             "reference_time_utc": reference.isoformat(),
             "retrieved_at_utc": retrieved_at.isoformat(),
         }

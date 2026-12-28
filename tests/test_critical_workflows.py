@@ -58,18 +58,17 @@ def fetch(self, method, url, **kwargs):
             if lat == 28:
                 dates[0] = (now.date() - timedelta(days=3)).isoformat()
             data = {'daily': {'time': dates, 'river_discharge': list(range(7)) if lat == 30 else [0]*7, 'river_discharge_mean': [10]*7}}
-    elif parts.path == '/v1/forecast':
+    elif parts.path in ('/v1/forecast', '/v1/gfs'):
         if params.get('start_hour'):
             start = datetime.fromisoformat(params['start_hour'])
             times = [(start + timedelta(hours=i)).isoformat(timespec='minutes') for i in range(73)]
-            ecmwf = 'precipitation_ecmwf_ifs025'
-            noaa = 'precipitation_gfs_seamless'
+            ecmwf = params.get('models') == 'ecmwf_ifs025'
             if lat == 36:
                 raise requests.ConnectionError('both comparison feeds unavailable')
-            data = {'utc_offset_seconds': 0, 'hourly_units': {ecmwf: 'mm', noaa: 'mm'},
-                    'hourly': {'time': times, ecmwf: [99] + [2] * 72, noaa: [99] + [1] * 72}}
-            if lat == 35:
-                data['hourly'][ecmwf][-1] = None
+            if lat == 35 and ecmwf:
+                raise requests.ConnectionError('ECMWF unavailable')
+            data = {'utc_offset_seconds': 0, 'hourly_units': {'precipitation': 'mm'},
+                    'hourly': {'time': times, 'precipitation': [99] + [2 if ecmwf else 1] * 72}}
             response._content = __import__('json').dumps(data).encode()
             return response
         params = parse_qs(parts.query)
@@ -360,6 +359,18 @@ def test_predict_live_sources_sar_optional_history_replay_and_input_validation(s
         assert replay.status_code == 200
         saved = replay.json()
         assert saved["geojson"] == body["geojson"] and saved["data_sources"] == body["data_sources"]
+        assert saved["gauge_evidence"] == body["gauge_evidence"]
+        if spatial == "ASSESSED":
+            evidence = body["satellite_evidence"]
+            assert evidence["status"] == "AVAILABLE" and len(evidence["bbox"]) == 4
+            assert len(evidence["features"]) == 2
+        if satellite == "STALE":
+            evidence = body["satellite_evidence"]
+            assert evidence["data_freshness_hours"] >= 48
+            assert len(evidence["archived_footprint"]["features"]) == 2
+            assert "features" not in evidence
+            assert body["spatial_impact"]["estimated_affected_area_km2"] is None
+            assert saved["satellite_evidence"] == evidence
     history = requests.get(f"{base}/api/prediction-history", params={"lat": 30, "lng": 91}, timeout=10).json()["history"]
     assert history and all(record["report_version"] == 2 for record in history)
     assert requests.get(f"{base}/api/prediction-history", params={"lat": 30}, timeout=10).status_code == 400
@@ -389,6 +400,15 @@ def test_predict_compares_live_models_and_keeps_optional_outages_separate(stack)
             assert models == {}
         stored = requests.get(f"{base}/api/prediction-history/{data['_id']}", timeout=10)
         assert stored.json()['rainfall_comparison'] == comparison
+
+    # Nearby observations are independent evidence and never substitute for GloFAS.
+    response = post(base, "unified-prediction", {"lat": 39, "lng": -77})
+    assert response.status_code == 200, response.text
+    report = response.json()
+    observation = report["gauge_evidence"]["observation"]
+    assert observation["station_id"] == "USGS-00001"
+    assert observation["discharge_m3s"] == pytest.approx(2.832)
+    assert report["prediction"]["risk_timeline"][0]["river_discharge_m3s"] == 0
 
 
 def test_gauge_outage_stale_and_real_zero(stack):
@@ -459,9 +479,13 @@ def test_timeline_accepts_72_future_hours_with_independent_model_fallback(stack)
         if lat == 30:
             assert end["precipitation_models_mm"]["ecmwf"] == 144
             assert body["precipitation_driver"] == "ecmwf"
+            assert body["alternate_precipitation_driver"] == "noaa"
+            assert end["alternate"]["projected_area_km2"] == 0
+            assert end["agreement"]["shared_recession_km2"] == body["base_area_km2"]
         else:
             assert body["precipitation_driver"] == "noaa"
             assert "ecmwf" not in end["precipitation_models_mm"]
+            assert "agreement" not in end
     invalid = post(base, "forecast-flood", {**request, "horizons": [73]})
     assert invalid.status_code == 422 and "72" in invalid.json()["error"]
 

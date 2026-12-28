@@ -19,6 +19,7 @@ from sar_water_mask import (
     fetch_jrc_occurrence,
     fetch_worldcover,
 )
+from skagit_stage import connected_stage, gauge_cell, terrain_navd88
 
 logger = logging.getLogger(__name__)
 CELL_M = 30
@@ -135,7 +136,7 @@ def screened_masks(elevation, allowed, seed, rainfall, soil, horizons):
         yield hour, extent, extent & ~seed, seed & ~extent
 
 
-def build_scenario(geometries, bbox, rainfall, soil, horizons):
+def build_scenario(geometries, bbox, rainfall, soil, horizons, *, river_stage=None, alternate_rainfall=None):
     west, south, east, north = bbox
     lat, lon = (south + north) / 2, (west + east) / 2
     # Use a local equal-area projection so cells have comparable square-metre areas.
@@ -156,6 +157,11 @@ def build_scenario(geometries, bbox, rainfall, soil, horizons):
     seed = allowed & source
     if not seed.any():
         raise TerrainUnavailable("No scan detections overlap mapped land with valid elevation at 30 m resolution.")
+    river_grid = None
+    if river_stage is not None:
+        cells = terrain_navd88(bbox, crs, transform, shape)
+        channel = gauge_cell(crs, transform, cells, land, domain)
+        river_grid = cells, channel
 
     def geometry(mask):
         polygons = [polygon["coordinates"] for polygon, _ in shapes(
@@ -173,9 +179,8 @@ def build_scenario(geometries, bbox, rainfall, soil, horizons):
     interior = np.zeros(shape, dtype=bool)
     interior[1:-1, 1:-1] = (domain[1:-1, 1:-1] & domain[:-2, 1:-1] & domain[2:, 1:-1]
                              & domain[1:-1, :-2] & domain[1:-1, 2:])
-    forecasts = {}
-    for hour, extent, expansion, recession in screened_masks(elevation, allowed, seed, rainfall, soil, horizons):
-        forecasts[hour] = {
+    def footprint(extent, expansion, recession):
+        return {
             "extent_geometry": geometry(extent),
             "expansion_geometry": geometry(expansion),
             "recession_geometry": geometry(recession),
@@ -184,6 +189,45 @@ def build_scenario(geometries, bbox, rainfall, soil, horizons):
             "recession_area_km2": area(recession),
             "clipped_to_analysis_area": bool(np.any(extent & ~interior)),
         }
+
+    forecasts = {}
+    primary = screened_masks(elevation, allowed, seed, rainfall, soil, horizons)
+    alternate = iter(()) if alternate_rainfall is None else screened_masks(
+        elevation, allowed, seed, alternate_rainfall, soil, horizons,
+    )
+    for hour, extent, expansion, recession in primary:
+        result = footprint(extent, expansion, recession)
+        other = next(alternate, None)
+        if river_grid is not None and hour in river_stage["forecast_stage_ft"]:
+            cells, channel = river_grid
+            stage = river_stage["forecast_stage_ft"][hour]
+            baseline_river = connected_stage(cells, allowed, domain, channel, river_stage["observed_stage_ft"])
+            stage_extent = connected_stage(cells, allowed, domain, channel, stage)
+            # Add newly connected land from river rise. Retain radar/rain evidence independently.
+            added = stage_extent & ~baseline_river
+            combined = extent | added
+            result["river_sensitivity"] = {
+                **footprint(combined, combined & ~seed, seed & ~combined),
+                "river_added_km2": area(added & ~extent),
+                "river_stage_ft": stage,
+            }
+        if other is not None:
+            _, other_extent, other_expansion, other_recession = other
+            shared = extent & other_extent
+            primary_only = extent & ~other_extent
+            alternate_only = other_extent & ~extent
+            shared_recession = recession & other_recession
+            result["alternate"] = footprint(other_extent, other_expansion, other_recession)
+            result["agreement"] = {
+                "shared_geometry": geometry(shared),
+                "primary_only_geometry": geometry(primary_only),
+                "alternate_only_geometry": geometry(alternate_only),
+                "shared_recession_geometry": geometry(shared_recession),
+                "shared_area_km2": area(shared),
+                "disagreement_area_km2": area(primary_only | alternate_only),
+                "shared_recession_km2": area(shared_recession),
+            }
+        forecasts[hour] = result
     return forecasts, {
         "base_area_km2": area(seed),
         "excluded_scan_grid_km2": area(source & domain & ~allowed),

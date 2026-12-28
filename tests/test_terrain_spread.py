@@ -76,3 +76,18 @@ def test_scenario_exports_real_geometry_and_allows_dry_end(monkeypatch):
     assert dry["extent_geometry"] is None and dry["projected_area_km2"] == 0
     assert shape(dry["recession_geometry"]).is_valid
     assert dry["recession_area_km2"] == info["base_area_km2"]
+
+
+def test_two_forecasts_partition_the_map_without_inventing_agreement(monkeypatch):
+    monkeypatch.setattr(spread, "_load_grid", lambda bbox, crs, transform, dims: (
+        np.zeros(dims), np.ones(dims, dtype=bool), False,
+    ))
+    scan = gpd.GeoSeries([box(-79.654, .959, -79.653, .960)], crs="EPSG:4326")
+    forecast, _ = spread.build_scenario(scan, [-79.66, .95, -79.64, .97],
+                                       [120], 0.45, [1], alternate_rainfall=[0])
+    result = forecast[1]
+    agreement = result["agreement"]
+    assert agreement["shared_area_km2"] == result["alternate"]["projected_area_km2"]
+    assert agreement["disagreement_area_km2"] == result["expansion_area_km2"] > 0
+    assert agreement["alternate_only_geometry"] is None
+    assert shape(agreement["primary_only_geometry"]).intersection(shape(agreement["shared_geometry"])).area == 0

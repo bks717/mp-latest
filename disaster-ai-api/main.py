@@ -736,9 +736,25 @@ async def predict_sar_evidence(lat, lng, radius):
         if timestamp.tzinfo is None:
             timestamp = timestamp.replace(tzinfo=timezone.utc)
         age_hours = (datetime.now(timezone.utc) - timestamp).total_seconds() / 3600
-        metadata = {"scene_id": scene.get("scene_id"), "acquisition_time": timestamp.isoformat(), "data_freshness_hours": round(age_hours, 1)}
-        if age_hours < 0 or age_hours > 48:
-            return {**metadata, "status": "STALE", "message": "The latest compatible SAR capture is outside the 48-hour evidence window."}
+        metadata = {"scene_id": scene.get("scene_id"), "acquisition_time": timestamp.isoformat(),
+                    "data_freshness_hours": round(age_hours, 1), "bbox": bbox}
+        if age_hours < 0:
+            return {**metadata, "status": "UNAVAILABLE", "message": "The radar catalog returned a future capture timestamp."}
+        if age_hours > 48:
+            stale = {**metadata, "status": "STALE", "message": "The latest Sentinel-1 capture is older than the 48-hour current evidence window."}
+            try:
+                archived = await asyncio.wait_for(
+                    asyncio.to_thread(run_live_sentinel1_inference, bbox, scene), timeout=50,
+                )
+            except Exception:
+                logger.warning("Dated Predict radar footprint unavailable", exc_info=True)
+                return stale
+            if archived.get("status") == "AVAILABLE":
+                stale["archived_footprint"] = {
+                    "features": archived.get("features", []),
+                    "area_km2": archived.get("flooded_area_km2"),
+                }
+            return stale
         result = await asyncio.to_thread(run_live_sentinel1_inference, bbox, scene)
         return {**result, **metadata}
 
