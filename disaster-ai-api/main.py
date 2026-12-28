@@ -1576,6 +1576,8 @@ class MultiScaleActionRequest(BaseModel):
     time_horizon_hours: Optional[int] = 0
     radius_km: Optional[float] = 6.0
     sar_features: Optional[List[Dict[str, Any]]] = None
+    sar_zone_id: Optional[str] = None
+    sar_point: Optional[Tuple[float, float]] = None
 
 @app.post("/action-multiscale")
 @app.post("/api/action-multiscale")
@@ -1591,11 +1593,11 @@ async def action_multiscale(request: MultiScaleActionRequest, response: Response
     print(f"🎯 Enhanced Multi-Scale Action Plan for [{lat:.4f}, {lng:.4f}] (profile={user_profile}, budget=${budget:,.0f}, horizon=T+{horizon}h)...")
     
     sar_feats = getattr(request, "sar_features", None)
-    if not sar_feats and _LATEST_SAR_SCAN and (time.time() - _LATEST_SAR_SCAN.get("timestamp", 0) < 3600):
+    if sar_feats is None and _LATEST_SAR_SCAN and (time.time() - _LATEST_SAR_SCAN.get("timestamp", 0) < 3600):
         s_lat = _LATEST_SAR_SCAN.get("lat", 0.0)
         s_lng = _LATEST_SAR_SCAN.get("lng", 0.0)
         dist_km = math.hypot(lat - s_lat, (lng - s_lng) * max(0.2, math.cos(math.radians(lat)))) * 111.0
-        if dist_km <= 30.0:
+        if abs(lat - s_lat) <= .0001 and abs(lng - s_lng) <= .0001:
             sar_feats = _LATEST_SAR_SCAN.get("features", [])
             print(f"🛰️ Auto-integrated {len(sar_feats)} Sentinel-1 SAR flood polygons from recent radar scan ({dist_km:.1f} km away)")
 
@@ -1608,8 +1610,12 @@ async def action_multiscale(request: MultiScaleActionRequest, response: Response
             budget_usd=budget,
             user_profile=user_profile,
             time_horizon_hours=horizon,
-            sar_features=sar_feats
+            sar_features=sar_feats,
+            sar_zone_id=request.sar_zone_id,
+            sar_point=request.sar_point,
         )
+        if plan.get("status") == "invalid" and response is not None:
+            response.status_code = 422
         if plan.get("status") == "unavailable" and response is not None:
             response.status_code = 503
         return plan

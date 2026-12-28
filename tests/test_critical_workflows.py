@@ -155,6 +155,41 @@ main.fetch_sentinel1_stac_scene = sar_scene
 main.run_live_sentinel1_inference = sar_inference
 main.impact_assessor._fetch_live_osm = impact_osm
 
+from flood_action_engine import FloodActionEngine
+import networkx as nx
+
+original_action_assessment = FloodActionEngine._fetch_latest_assessment
+def action_assessment(self, lat, lng, radius_km=6, sar_features=None):
+    if lat != 40:
+        return original_action_assessment(self, lat, lng, radius_km=radius_km, sar_features=sar_features)
+    facilities = [
+        {'id': 501, 'lat': 40.002, 'lon': 91.002, 'tags': {'amenity': 'school', 'name': 'East School'}},
+        {'id': 502, 'lat': 40.011, 'lon': 91.012, 'tags': {'amenity': 'hospital', 'name': 'West Hospital'}},
+    ]
+    return {'flow_ratio': 1.3, 'elevation': 20, 'elements': facilities, 'hazard_zones': {'features': sar_features or []}}
+
+def action_network(bounds, profile, *, preserve_road_vertices=False):
+    graph = nx.MultiDiGraph()
+    for node, (x, y) in enumerate(((91.0013, 40.00105), (91.002, 40.002), (91.0103, 40.01005), (91.012, 40.011),
+                                  (91.00105, 40.00115), (91.00105, 40.00135))):
+        graph.add_node(node, x=x, y=y)
+    for a, b in ((0, 1), (2, 3), (4, 5)):
+        graph.add_edge(a, b, length=175, travel_time=2)
+    # The nearest mapped departure only reaches the school via a flooded shortcut.
+    from shapely.geometry import LineString
+    graph.add_edge(4, 1, length=180, travel_time=2, geometry=LineString([
+        (91.00105, 40.00115), (91.00105, 40.00105), (91.002, 40.002),
+    ]))
+    return graph
+
+FloodActionEngine._fetch_latest_assessment = action_assessment
+main.flood_action_engine.router.load_road_network = action_network
+import spatial_hazard_generator
+spatial_hazard_generator.sample_elevation_along_route = lambda *args, **kwargs: {
+    'elevation_gain_m': 4.2, 'max_grade_pct': 2.1,
+    'elevation_profile': [{'distance_km': 0, 'elevation_m': 14}, {'distance_km': .175, 'elevation_m': 18.2}],
+}
+
 def hazard(*args, **kwargs):
     return {'geojson': {'type': 'FeatureCollection', 'features': []}}
 main.hazard_generator.generate_spatial_hazard = hazard
@@ -321,6 +356,49 @@ def test_missing_inputs_withhold_predictions_and_plans(stack):
     assert good.json()["factors"]["historical_mean_discharge"]["value"] == 20
     assert "historical_return_period" not in good.json()["factors"]
     assert db.predictions.count_documents({}) == previous + 1
+
+
+def test_action_plan_routes_each_sar_part_without_substituting_the_scan_center(stack):
+    from shapely.geometry import MultiPolygon, Point, box, mapping, shape
+
+    base, _, _ = stack
+    scan = post(base, "sar/multiscale", {"lat": 40, "lng": 91}).json()
+    detections = list(scan["geojson"]["features"])
+    extra = [box(91.02 + k * .001, 40.02, 91.0201 + k * .001, 40.0201) for k in range(6)]
+    detections.append({"type": "Feature", "properties": {}, "geometry": mapping(MultiPolygon(extra))})
+    body = {"lat": 40, "lng": 91, "sar_features": detections}
+
+    for zone, expected, facility in (("sar-1-1", [40.00105, 91.0013], "East School"),
+                                     ("sar-2-1", [40.01005, 91.0103], "West Hospital")):
+        response = post(base, "action/multiscale", {**body, "sar_zone_id": zone})
+        assert response.status_code == 200, response.text
+        report = response.json()
+        assert report["scan_center"] == {"lat": 40, "lng": 91}
+        assert report["route_coverage"]["zone_count"] == 8
+        assert report["route_coverage"]["selected_zone_id"] == zone
+        assert report["route_coverage"]["road_access"] == expected
+        assert len(report["all_flood_origins"]) == 8
+        flood_polygon = next(f for f in report["geojson"]["features"] if f["properties"].get("action_zone_id") == zone)
+        origin = report["flood_origin"]["location"]
+        assert shape(flood_polygon["geometry"]).contains(Point(origin[1], origin[0]))
+        destination, = report["destinations"]
+        assert destination["name"] == facility
+        assert destination["verified"] is True
+        route = destination["primary_route"]
+        assert route["safety_score"] == 98
+        assert route["elevation_gain_m"] == 4.2
+        assert route["coordinates"][0] == expected[::-1]
+        assert len(report["tiers"]) == 4 and report["resource_allocation"]["budget_total_usd"] == 100000
+
+    remote = post(base, "action/multiscale", {**body, "sar_zone_id": "sar-3-6"})
+    assert remote.status_code == 200, remote.text
+    assert remote.json()["route_coverage"]["status"] == "no_mapped_route"
+    assert remote.json()["route_coverage"]["reason"] == "no_dry_departure"
+    assert remote.json()["destinations"] == []
+    assert len(remote.json()["institution_candidates"]) == 2
+    clicked = post(base, "action/multiscale", {**body, "sar_point": [40.01005, 91.01005]})
+    assert clicked.json()["route_coverage"]["selected_zone_id"] == "sar-2-1"
+    assert post(base, "action/multiscale", {**body, "sar_zone_id": "sar-99-1"}).status_code == 422
 
 
 def test_predict_live_sources_sar_optional_history_replay_and_input_validation(stack):

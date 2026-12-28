@@ -2028,6 +2028,11 @@
                     <div class="loader-text" id="action-loader-text">Synthesizing flood-aware evacuation corridors & shelter dispatch…</div>
                 </div>
                 <div class="status-box" id="action-status">Ready. Select coordinates or click Generate Flood-Aware Multi-Scale Action Plan.</div>
+                <div id="action-zone-picker" hidden style="margin-top:10px">
+                    <label for="action-zone-select" class="section-label">Detected SAR flood zones</label>
+                    <select id="action-zone-select" class="field" style="width:100%"></select>
+                    <p id="action-zone-coverage" class="hint"></p>
+                </div>
 
                 <!-- Multi-Scale Operational Action Cards & Resource Allocation -->
                 <div id="action-multiscale-results" style="display:none; margin-top:14px;">
@@ -3362,62 +3367,25 @@ window.evacuateFromSpecificFloodPoint = function(e, directLat, directLng) {
         }
     }
     if (lat != null && lng != null) {
-        switchTab('action');
-        const latIn = document.getElementById('actionLat');
-        const lngIn = document.getElementById('actionLng');
-        if (latIn) latIn.value = lat.toFixed(4);
-        if (lngIn) lngIn.value = lng.toFixed(4);
-        setTarget(lat, lng, true);
-        toast(`Evacuating directly from flood inundation sector: [${lat.toFixed(4)}, ${lng.toFixed(4)}]`, 'ok');
-        setTimeout(() => runMultiScaleActionPlan(), 300);
+        launchActionPlanFromSar([lat, lng]);
     }
 };
 
-function launchActionPlanFromSar() {
+function launchActionPlanFromSar(sarPoint = null) {
+    const scan = window.floodwatchSharedContext;
     switchTab('action');
-    let lat = null;
-    let lng = null;
-    if (window.lastSelectedFloodCoord) {
-        lat = window.lastSelectedFloodCoord[0];
-        lng = window.lastSelectedFloodCoord[1];
-    } else if (window.floodwatchSharedContext && window.floodwatchSharedContext.geojson && window.floodwatchSharedContext.geojson.features && window.floodwatchSharedContext.geojson.features.length > 0) {
-        for (const feat of window.floodwatchSharedContext.geojson.features) {
-            if (feat.geometry && feat.geometry.coordinates) {
-                const geom = feat.geometry;
-                if (geom.type === 'Polygon' && geom.coordinates[0] && geom.coordinates[0].length > 0) {
-                    lat = geom.coordinates[0][0][1];
-                    lng = geom.coordinates[0][0][0];
-                    break;
-                } else if (geom.type === 'MultiPolygon' && geom.coordinates[0] && geom.coordinates[0][0] && geom.coordinates[0][0].length > 0) {
-                    lat = geom.coordinates[0][0][0][1];
-                    lng = geom.coordinates[0][0][0][0];
-                    break;
-                }
-            }
-        }
+    if (!scan?.geojson?.features?.length) {
+        document.getElementById('action-status').textContent = 'A completed SAR scan with potential inundation detections is required.';
+        return;
     }
-    if (lat == null || lng == null) {
-        if (window.floodwatchSharedContext && window.floodwatchSharedContext.lat != null) {
-            lat = window.floodwatchSharedContext.lat;
-            lng = window.floodwatchSharedContext.lng;
-        } else if (selectedLat != null && selectedLng != null) {
-            lat = selectedLat;
-            lng = selectedLng;
-        }
-    }
-    if (lat != null && lng != null) {
-        const latIn = document.getElementById('actionLat');
-        const lngIn = document.getElementById('actionLng');
-        if (latIn) latIn.value = lat.toFixed(4);
-        if (lngIn) lngIn.value = lng.toFixed(4);
-    }
-    toast('Routing evacuation directly from inundated flood area to safe high ground...', 'ok', 3000);
-    setTimeout(() => {
-        runMultiScaleActionPlan();
-    }, 350);
+    document.getElementById('actionLat').value = scan.lat.toFixed(4);
+    document.getElementById('actionLng').value = scan.lng.toFixed(4);
+    runMultiScaleActionPlan(null, sarPoint);
 }
 
-async function runMultiScaleActionPlan() {
+async function runMultiScaleActionPlan(sarZoneId = null, sarPoint = null) {
+    const btn = document.getElementById('actionMultiScaleBtn');
+    if (btn?.disabled) return;
     let lat = parseFloat(document.getElementById('actionLat')?.value);
     let lng = parseFloat(document.getElementById('actionLng')?.value);
     if (isNaN(lat) || isNaN(lng)) {
@@ -3440,7 +3408,6 @@ async function runMultiScaleActionPlan() {
     const user_profile = document.getElementById('actionProfileSelect')?.value || 'vehicle';
     const time_horizon_hours = parseInt(document.getElementById('actionHorizonSelect')?.value || '0', 10);
 
-    const btn = document.getElementById('actionMultiScaleBtn');
     const loader = document.getElementById('action-loader');
     const statusEl = document.getElementById('action-status');
     const statusBanner = document.getElementById('action-status-banner');
@@ -3450,8 +3417,13 @@ async function runMultiScaleActionPlan() {
     const destContainer = document.getElementById('action-destinations-container');
     const tiersContainer = document.getElementById('action-tiers-container');
     const limitationsBox = document.getElementById('action-limitations-box');
+    const zonePicker = document.getElementById('action-zone-picker');
+    const zoneSelect = document.getElementById('action-zone-select');
 
     if (btn) btn.disabled = true;
+    zoneSelect.disabled = true;
+    if (resultsPanel) resultsPanel.style.display = 'none';
+    lastActionPlanData = null;
     if (loader) loader.classList.add('show');
     if (badge) { badge.textContent = 'ROUTING'; badge.className = 'metric-status-pill warning'; }
     if (statusEl) statusEl.textContent = `Computing flood-aware evacuation routes (${user_profile}, T+${time_horizon_hours}h)...`;
@@ -3476,24 +3448,37 @@ async function runMultiScaleActionPlan() {
     actionDestinationMarkers = [];
 
     try {
-        let sar_features = null;
-        if (window.floodwatchSharedContext && window.floodwatchSharedContext.geojson && Array.isArray(window.floodwatchSharedContext.geojson.features)) {
-            sar_features = window.floodwatchSharedContext.geojson.features;
-        }
+        const scan = window.floodwatchSharedContext;
+        const matchesScan = Number.isFinite(scan?.lat) && Number.isFinite(scan?.lng)
+            && Math.abs(lat - scan.lat) <= .0001 && Math.abs(lng - scan.lng) <= .0001;
+        const sarFeatures = matchesScan ? scan.geojson?.features : undefined;
+        if ((sarZoneId || sarPoint) && !sarFeatures?.length) throw new Error('The SAR scan has changed. Open Action Plan from the latest scan.');
 
         const res = await fetch('/api/action/multiscale', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 lat, lng, budget, user_profile, time_horizon_hours,
-                sar_features: sar_features
+                sar_features: sarFeatures,
+                sar_zone_id: sarZoneId,
+                sar_point: sarPoint,
             })
         });
         const data = await res.json();
-        if (data.error) throw new Error(data.error);
+        if (!res.ok || data.error) throw new Error(data.error || 'Action planning data is unavailable.');
 
         lastActionPlanData = data;
         if (resultsPanel) resultsPanel.style.display = 'block';
+        const coverage = data.route_coverage;
+        zonePicker.hidden = !coverage;
+        if (coverage) {
+            zoneSelect.replaceChildren(...data.all_flood_origins.map(zone =>
+                new Option(`${zone.name} · ${zone.area_km2.toLocaleString(undefined, {maximumFractionDigits: 6})} km²`, zone.id)));
+            zoneSelect.value = coverage.selected_zone_id;
+            zoneSelect.onchange = () => runMultiScaleActionPlan(zoneSelect.value);
+            document.getElementById('action-zone-coverage').textContent =
+                `${coverage.zone_count} detected areas. Choose a zone to calculate its own routes and institution details.`;
+        }
 
         // 1. Populate resource allocation
         const alloc = data.resource_allocation || {};
@@ -3510,18 +3495,33 @@ async function runMultiScaleActionPlan() {
 
         // Hazard polygons
         features.filter(f => f.geometry && (f.geometry.type === 'Polygon' || f.geometry.type === 'MultiPolygon')).forEach(h => {
-            L.geoJSON(h, {
+            const activeZone = h.properties.action_zone_id && h.properties.action_zone_id === coverage?.selected_zone_id;
+            const hazard = L.geoJSON(h, {
                 style: {
                     color: h.properties.stroke_color || '#ef4444',
                     fillColor: h.properties.fill_color || '#ef4444',
                     fillOpacity: h.properties.fill_opacity || 0.28,
-                    weight: 2
+                    weight: activeZone ? 4 : 2
                 }
-            }).bindPopup(`
+            }).addTo(actionPlanLayers.floodHazard);
+            const zoneId = h.properties.action_zone_id;
+            if (zoneId && coverage) {
+                const zone = data.all_flood_origins.find(entry => entry.id === zoneId);
+                const popup = document.createElement('div');
+                const name = document.createElement('b');
+                name.textContent = zone?.name || 'SAR detection';
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'btn btn-ghost';
+                button.textContent = 'Plan routes for this zone';
+                button.onclick = () => runMultiScaleActionPlan(zoneId);
+                popup.append(name, button);
+                hazard.bindPopup(popup);
+            } else hazard.bindPopup(`
                 <b>🌊 ${h.properties.zone_type || 'Flood Hazard Extent'}</b><br>
                 Severity: <b>${h.properties.severity || 'Critical'}</b><br>
                 ${h.properties.description || ''}
-            `).addTo(actionPlanLayers.floodHazard);
+            `);
         });
 
         // 2b. Render Evacuation Origin / Source Pin (Flooded Area)
@@ -3529,13 +3529,16 @@ async function runMultiScaleActionPlan() {
         const originLat = (data.coordinates && data.coordinates.lat != null) ? data.coordinates.lat : lat;
         const originLng = (data.coordinates && data.coordinates.lng != null) ? data.coordinates.lng : lng;
 
-        // Update coordinate input fields so operator sees exact flooded origin
-        if (latIn) latIn.value = originLat.toFixed(4);
-        if (lngIn) lngIn.value = originLng.toFixed(4);
+        // Keep the scan target in the input fields while changing SAR zones.
+        if (!coverage) {
+            if (latIn) latIn.value = originLat.toFixed(4);
+            if (lngIn) lngIn.value = originLng.toFixed(4);
+        }
 
         const originElevStr = (destinations.length > 0 && destinations[0].primary_route && destinations[0].primary_route.elevation_profile && destinations[0].primary_route.elevation_profile.length > 0)
             ? `${destinations[0].primary_route.elevation_profile[0].elevation_m.toFixed(0)}m ASL`
-            : 'Flood Inundation Level';
+            : 'Unavailable';
+        const sourceLabel = coverage ? 'SELECTED SAR ZONE' : 'PLAN ORIGIN';
 
         const sourceIcon = L.divIcon({
             className: 'custom-source-divicon',
@@ -3545,7 +3548,7 @@ async function runMultiScaleActionPlan() {
                     <div class="source-pulse-core">
                         <span>🚨</span>
                     </div>
-                    <div class="source-pin-label">ORIGIN (FLOOD ZONE)</div>
+                    <div class="source-pin-label">${sourceLabel}</div>
                 </div>
             `,
             iconSize: [44, 44],
@@ -3561,15 +3564,15 @@ async function runMultiScaleActionPlan() {
             <div style="font-family:inherit; min-width:240px;">
                 <div style="display:flex; align-items:center; gap:6px; margin-bottom:6px;">
                     <span style="font-size:16px;">🚨</span>
-                    <b style="color:#ef4444; font-size:12px;">EVACUATION ORIGIN (FLOOD ZONE)</b>
+                    <b style="color:#ef4444; font-size:12px;">${sourceLabel}</b>
                 </div>
                 <div style="font-size:11px; line-height:1.55; color:var(--text-1);">
                     <div>Sector: <b style="color:var(--text-0);">${sectorName}</b></div>
                     <div>Location: <b>${originLat.toFixed(5)}° N, ${originLng.toFixed(5)}° E</b></div>
-                    <div>Origin Elevation: <b>${originElevStr}</b></div>
+                    <div>Route-start elevation: <b>${originElevStr}</b></div>
                     <div>Hazard Status: <b style="color:#ef4444;">ACTIVE INUNDATION AREA (${areaStr})</b></div>
                     <div>Source Data: <b>Sentinel-1 SAR Radar / Copernicus DEM</b></div>
-                    <div style="margin-top:6px; font-size:10px; color:var(--text-2);">Follow green safe escape lines away from red flood areas to reach safe high grounds.</div>
+                    <div style="margin-top:6px; font-size:10px; color:var(--text-2);">Confirm road access and follow local authorities before travel.</div>
                 </div>
             </div>
         `);
@@ -3582,38 +3585,54 @@ async function runMultiScaleActionPlan() {
         originCard.style.padding = '10px 12px';
         originCard.style.marginBottom = '12px';
 
-        let sectorChipsHtml = '';
-        if (Array.isArray(data.all_flood_origins) && data.all_flood_origins.length > 1) {
-            sectorChipsHtml = `
-                <div style="margin-top:8px; padding-top:8px; border-top:1px dashed rgba(239, 68, 68, 0.35);">
-                    <div style="font-size:10px; color:var(--text-2); margin-bottom:4px; font-weight:700;">SWITCH FLOODED SECTOR:</div>
-                    <div style="display:flex; flex-wrap:wrap; gap:4px;">
-                        ${data.all_flood_origins.map((fo, idx) => `
-                            <button class="btn btn-ghost" style="padding:2px 7px; font-size:9.5px; height:auto; border:1px solid ${idx===0 ? '#ef4444' : 'var(--border-base)'}; color:${idx===0 ? '#fca5a5' : 'var(--text-1)'};" onclick="window.evacuateFromSpecificFloodPoint(null, ${fo.location[0]}, ${fo.location[1]})">
-                                ${fo.name}
-                            </button>
-                        `).join('')}
-                    </div>
-                </div>
-            `;
-        }
+        const access = coverage?.road_access;
+        const routeCheckUnavailable = ['road_data_unavailable', 'routing_unavailable'].includes(coverage?.reason);
+        const routeUnavailableMessages = {
+            no_dry_departure: 'No usable mapped road departure within 300 m of this flood boundary for the selected profile.',
+            no_dry_connection: 'Nearby mapped roads do not connect to a candidate institution without crossing the mapped hazard.',
+            no_destinations: 'No candidate destination was found outside the mapped hazard.',
+            road_data_unavailable: 'OpenStreetMap road data could not be loaded. Retry to check route coverage.',
+            routing_unavailable: 'The route check could not finish. Retry to check route coverage.',
+            no_validated_route: 'The calculated paths did not pass the mapped hazard check.',
+        };
+        if (access) L.circleMarker(access, {radius: 7, color: '#38bdf8', fillOpacity: 0.85})
+            .bindTooltip('Mapped road departure').addTo(actionPlanLayers.sourcePin);
 
         originCard.innerHTML = `
             <div style="display:flex; justify-content:space-between; align-items:center;">
                 <div style="display:flex; align-items:center; gap:6px;">
                     <span style="font-size:16px;">🚨</span>
-                    <span style="font-weight:700; color:#fca5a5; font-size:12px;">EVACUATION ORIGIN (RED FLOOD ZONE)</span>
+                    <span style="font-weight:700; color:#fca5a5; font-size:12px;">${sourceLabel}</span>
                 </div>
                 <button class="btn btn-ghost" style="padding:2px 8px; font-size:10px; height:auto; color:#ef4444; border:1px solid rgba(239,68,68,0.4);" onclick="highlightOriginOnMap()">📍 View Pin</button>
             </div>
             <div style="margin-top:5px; font-size:11px; line-height:1.5; color:var(--text-1);">
                 <div>Sector: <b style="color:var(--text-0);">${sectorName}</b></div>
-                <div>Coordinates: <b style="font-family:var(--font-mono);">${originLat.toFixed(5)}° N, ${originLng.toFixed(5)}° E</b> · Elevation: <b>${originElevStr}</b></div>
-                <div style="font-size:10px; color:var(--text-2); margin-top:2px;">Routes begin directly within the inundated water surface and navigate out along clear high-ground escape paths.</div>
+                <div>Zone coordinates: <b style="font-family:var(--font-mono);">${originLat.toFixed(5)}°, ${originLng.toFixed(5)}°</b></div>
+                ${access ? `<div>Mapped road departure: <b>${access[0].toFixed(5)}°, ${access[1].toFixed(5)}°</b> · ${originElevStr}</div>
+                <div>Access from inside the inundated area needs on-site confirmation.</div>` : coverage ? `<div>${routeUnavailableMessages[coverage.reason] || 'No mapped road route for this zone under the selected profile and horizon.'}</div>` : ''}
             </div>
-            ${sectorChipsHtml}
         `;
+        if (routeCheckUnavailable) {
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.className = 'btn btn-ghost';
+            retry.textContent = 'Retry this zone';
+            retry.onclick = () => runMultiScaleActionPlan(coverage.selected_zone_id);
+            originCard.append(retry);
+        }
         destContainer.appendChild(originCard);
+        if (coverage && !destinations.length && data.institution_candidates?.length) {
+            const list = document.createElement('ul');
+            const heading = document.createElement('p');
+            heading.textContent = 'Nearby destination candidates · road access unconfirmed';
+            for (const candidate of data.institution_candidates) {
+                const item = document.createElement('li');
+                item.textContent = `${candidate.name} · ${candidate.type} · ${candidate.distance_km} km from the zone · capacity estimate ${candidate.capacity}`;
+                list.append(item);
+            }
+            destContainer.append(heading, list);
+        }
 
         // Destination routes & shelters
         destinations.forEach((dest, dIdx) => {
@@ -3866,10 +3885,15 @@ async function runMultiScaleActionPlan() {
             const b = document.getElementById(`action-stage-${i}`);
             if (b) { b.classList.remove('active'); b.classList.add('completed'); }
         }
-        if (badge) { badge.textContent = 'DEPLOYED'; badge.className = 'metric-status-pill available'; }
-        if (statusBanner) statusBanner.textContent = `✅ Flood-aware evacuation routes active for ${destinations.length} verified safe destinations.`;
-        if (statusEl) statusEl.textContent = `✅ Action plan ready: ${destinations.length} verified routes computed with elevation profiles.`;
-        toast(`Flood-Aware Action Plan generated: ${destinations.length} verified corridors ready!`, 'ok');
+        if (badge) {
+            badge.textContent = destinations.length ? 'PLAN READY' : 'ROUTE UNAVAILABLE';
+            badge.className = `metric-status-pill ${destinations.length ? 'available' : 'warning'}`;
+        }
+        const resultLabel = coverage ? `${sectorName} · ${destinations.length ? `${destinations.length} mapped route candidates` : routeCheckUnavailable ? 'Route check unavailable' : 'No mapped route found'}`
+            : `Action plan ready · ${destinations.length} destination candidates`;
+        if (statusBanner) statusBanner.textContent = resultLabel;
+        if (statusEl) statusEl.textContent = resultLabel;
+        toast(resultLabel, destinations.length ? 'ok' : 'warn');
 
     } catch (err) {
         if (statusEl) statusEl.textContent = '❌ Error: ' + err.message;
@@ -3879,6 +3903,7 @@ async function runMultiScaleActionPlan() {
     } finally {
         if (loader) loader.classList.remove('show');
         if (btn) btn.disabled = false;
+        zoneSelect.disabled = false;
     }
 }
 async function runOptimization(evt) {

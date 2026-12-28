@@ -1058,7 +1058,7 @@ app.get('/api/impact/history', async (req, res) => {
 
 app.post(['/api/action/multiscale', '/api/action-plan/generate'], async (req, res) => {
     try {
-        const { lat, lng, budget, user_profile, time_horizon_hours, radius_km, sar_features } = req.body;
+        const { lat, lng, budget, user_profile, time_horizon_hours, radius_km, sar_features, sar_zone_id, sar_point } = req.body;
         if (lat == null || lng == null) {
             return res.status(400).json({ error: 'lat and lng coordinates are required.' });
         }
@@ -1074,9 +1074,11 @@ app.post(['/api/action/multiscale', '/api/action-plan/generate'], async (req, re
                 user_profile: user_profile || 'vehicle',
                 time_horizon_hours: parseInt(time_horizon_hours || 0, 10),
                 radius_km: parseFloat(radius_km || 6.0),
-                sar_features: Array.isArray(sar_features) ? sar_features : undefined
+                sar_features: Array.isArray(sar_features) ? sar_features : undefined,
+                sar_zone_id,
+                sar_point,
             },
-            { timeout: 600_000, validateStatus: status => status === 200 || status === 503 }
+            { timeout: 600_000, validateStatus: status => [200, 422, 503].includes(status) }
         );
 
         // Store into MongoDB action_plans collection for reproducible incident command records

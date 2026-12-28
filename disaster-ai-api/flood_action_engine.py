@@ -61,6 +61,7 @@ class FloodActionEngine:
         self.temporal_engine = get_temporal_engine()
         self.router = FloodAwareRouter(flood_penalty=1000.0)
         self._route_cache = {}
+        self._sar_temporal_snapshot = None
 
     def _fetch_latest_assessment(
         self,
@@ -72,7 +73,14 @@ class FloodActionEngine:
         """
         Gathers live temporal hydrology, river telemetry, and delineates genuine flood zones.
         """
-        temporal_data = self.temporal_engine.collect_temporal_dataset(lat, lng, radius_km=radius_km)
+        key = (lat, lng, radius_km)
+        snapshot = self._sar_temporal_snapshot if sar_features else None
+        if snapshot and snapshot[0] == key and time.monotonic() - snapshot[1] < 300:
+            temporal_data = snapshot[2]
+        else:
+            temporal_data = self.temporal_engine.collect_temporal_dataset(lat, lng, radius_km=radius_km)
+            if sar_features and temporal_data["status"] == "success":
+                self._sar_temporal_snapshot = (key, time.monotonic(), temporal_data)
         if temporal_data["status"] != "success":
             return temporal_data
         snap = temporal_data.get("current_snapshot", {})
@@ -294,6 +302,81 @@ class FloodActionEngine:
 
         return primary_lat, primary_lng, primary_info, all_flood_origins
 
+    def _sar_sectors(self, features):
+        """Keep every valid polygon part, including small and disconnected detections."""
+        sectors = {}
+        for i, feature in enumerate(features or []):
+            try:
+                geometry = shape(feature["geometry"])
+            except (AttributeError, KeyError, TypeError, ValueError):
+                continue
+            if geometry.is_empty or not geometry.is_valid or geometry.geom_type not in ("Polygon", "MultiPolygon"):
+                continue
+            parts = geometry.geoms if geometry.geom_type == "MultiPolygon" else (geometry,)
+            for j, part in enumerate(parts):
+                point = part.representative_point()
+                area = part.area * 111.32 ** 2 * math.cos(math.radians(point.y))
+                sector_id = f"sar-{i+1}-{j+1}"
+                label = f"SAR zone {i+1}" + (f" · part {j+1}" if len(parts) > 1 else "")
+                sectors[sector_id] = (part, {
+                    "id": sector_id, "name": label, "zone_name": label,
+                    "location": [point.y, point.x], "is_inside_flood": True,
+                    "selection_method": "SAR_POLYGON_INTERIOR", "area_km2": round(area, 6),
+                }, {
+                    "type": "Feature", "geometry": mapping(part),
+                    "properties": {**(feature.get("properties") or {}), "action_zone_id": sector_id},
+                })
+        return sectors
+
+    @staticmethod
+    def _sar_road_access(graph, zone, hazard):
+        """Return nearby dry road nodes ordered by distance to the mapped flood boundary."""
+        departures = []
+        lon_scale = max(.01, math.cos(math.radians(zone.representative_point().y)))
+        boundary = zone.boundary
+        west, south, east, north = zone.bounds
+        lat_pad = .3 / 111.32
+        lon_pad = lat_pad / lon_scale
+        for node, attrs in graph.nodes(data=True):
+            lng, lat = attrs["x"], attrs["y"]
+            if not (west - lon_pad <= lng <= east + lon_pad and south - lat_pad <= lat <= north + lat_pad):
+                continue
+            point = Point(lng, lat)
+            if not graph.out_degree(node) or hazard.intersects(point):
+                continue
+            # Use the closest point on the real polygon boundary for access distance.
+            edge_point = boundary.interpolate(boundary.project(point))
+            km = 111.32 * math.hypot((lng - edge_point.x) * lon_scale, lat - edge_point.y)
+            if km <= .3:
+                departures.append((km, node, (lat, lng)))
+        return sorted(departures, key=lambda departure: departure[0])
+
+    def _sar_route_options(self, graph, zone, hazard, shelters):
+        dry_graph = graph.copy()
+        dry_graph.remove_edges_from((u, v, k) for u, v, k, data in graph.edges(keys=True, data=True) if data.get("flooded"))
+        departures = self._sar_road_access(dry_graph, zone, hazard)
+        if not departures:
+            return dry_graph, None, [], "no_dry_departure"
+
+        # The router snaps each facility to a road node. Check that connection and
+        # trace incoming dry roads to see which departures can actually reach it.
+        candidates = []
+        for shelter in shelters:
+            lat, lng = shelter["location"]
+            node = self.router.find_nearest_node(dry_graph, lat, lng)
+            if node is None:
+                continue
+            attrs = dry_graph.nodes[node]
+            road_point, facility = (attrs["x"], attrs["y"]), (lng, lat)
+            connector = Point(facility) if facility == road_point else LineString([road_point, facility])
+            if not connector.intersects(hazard):
+                candidates.append((shelter, nx.ancestors(dry_graph, node)))
+        for _, node, coords in departures:
+            reachable = [shelter for shelter, ancestors in candidates if node in ancestors]
+            if reachable:
+                return dry_graph, coords, reachable, None
+        return dry_graph, None, [], "no_dry_connection"
+
     def _discover_shelters(
         self,
         lat: float,
@@ -402,19 +485,27 @@ class FloodActionEngine:
         shelters: List[Dict[str, Any]],
         hazard_union,
         profile: str = "vehicle",
-        time_horizon_hours: int = 0
+        time_horizon_hours: int = 0,
+        sar_zone=None,
+        coverage=None,
     ) -> List[Dict[str, Any]]:
         """
         Computes flood-aware primary and alternative routes from origin to each destination shelter.
         Samples Copernicus DEM along each route for true elevation ascent & slope profile.
         """
         if not shelters:
+            if coverage is not None:
+                coverage["reason"] = "no_destinations"
             return []
 
         lat, lng = source
-        target_shelters = shelters[:4]
+        target_shelters = shelters if sar_zone is not None else shelters[:4]
         all_lats = [lat] + [s["location"][0] for s in target_shelters]
         all_lngs = [lng] + [s["location"][1] for s in target_shelters]
+        if sar_zone is not None:
+            west, south, east, north = sar_zone.bounds
+            all_lats.extend((south, north))
+            all_lngs.extend((west, east))
         pad = 0.025  # ~2.5km padding
         bbox = (
             min(all_lngs) - pad,
@@ -427,25 +518,49 @@ class FloodActionEngine:
         G = None
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            future = executor.submit(self.router.load_road_network, bbox, profile)
-            G = future.result(timeout=6.0)
+            kwargs = {"preserve_road_vertices": True} if sar_zone is not None else {}
+            future = executor.submit(self.router.load_road_network, bbox, profile, **kwargs)
+            G = future.result(timeout=12.0 if sar_zone is not None else 6.0)
         except Exception as e:
-            logger.warning(f"OSM network download timed out (6s) or failed: {e}. Falling back to terrain direct routing.")
+            logger.warning("OSM network download timed out or failed: %s", e)
             G = None
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
         if G is not None:
             try:
+                if sar_zone is not None:
+                    G = G.copy()
                 G = self.router.apply_flood_penalties(G, [], hazard_union, profile=profile)
+                if sar_zone is not None:
+                    G, access, target_shelters, reason = self._sar_route_options(G, sar_zone, hazard_union, target_shelters)
+                    if access is None:
+                        coverage["reason"] = reason
+                        return []
+                    source = access
                 raw_routes = self.router.compute_evacuation_routes(
-                    G, source, target_shelters, max_routes=len(target_shelters), hazard_union=hazard_union, profile=profile
+                    G, source, target_shelters, max_routes=min(4, len(target_shelters)), hazard_union=hazard_union, profile=profile
                 )
+                if sar_zone is not None:
+                    checked = []
+                    for route in raw_routes:
+                        if route.get("flooded_segments") == 0 and "DIRECT CORRIDOR" not in route.get("status", "") \
+                                and not shape(route["geometry"]).intersects(hazard_union):
+                            route["alternatives"] = [alt for alt in route.get("alternatives", [])
+                                                     if alt.get("flooded_segments") == 0 and
+                                                     not shape(alt["geometry"]).intersects(hazard_union)]
+                            checked.append(route)
+                    if not checked:
+                        coverage["reason"] = "no_validated_route"
+                    return checked
                 if raw_routes:
                     return raw_routes
             except Exception as e:
                 logger.warning(f"Graph routing failed: {e}")
 
+        if sar_zone is not None:
+            coverage["reason"] = "road_data_unavailable" if G is None else "routing_unavailable"
+            return []
         logger.warning(f"Using terrain-aware elevation corridors ({profile})...")
         fallback_routes = []
         for i, s in enumerate(shelters):
@@ -482,7 +597,7 @@ class FloodActionEngine:
 
     def _rank_route_destination_pairs(
         self,
-        destinations: List[Dict[str, Any]]
+        destinations: List[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
         """
         Multi-criteria route ranking:
@@ -559,7 +674,8 @@ class FloodActionEngine:
         budget: float,
         flow_ratio: float,
         elev: float,
-        destinations: List[Dict[str, Any]]
+        destinations: List[Dict[str, Any]],
+        zone_name: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
         Generates 4 operational escalation tiers integrating verified routes & shelters.
@@ -587,12 +703,13 @@ class FloodActionEngine:
             # Action 1: Evacuation Corridor & Shelter Directive
             if dest:
                 pr = dest["primary_route"]
+                sector = zone_name or f"Sector {chr(65+idx)}"
                 tier_actions.append({
                     "id": f"act-{idx+1}-1",
                     "title": f"Activate Evacuation Corridor to {dest['name']}",
                     "type": "evacuation_support",
                     "action_level": "EMERGENCY RESPONSE" if flow_ratio > 1.3 else "PREPARE",
-                    "desc": f"Direct Sector {chr(65+idx)} evacuees via {pr['distance_km']} km corridor to {dest['name']}. Status: {pr['status']} (ETA: {pr['travel_time_min']} min, {dest['headroom_pct']}% headroom).",
+                    "desc": f"Direct {sector} evacuees via {pr['distance_km']} km corridor to {dest['name']}. Status: {pr['status']} (ETA: {pr['travel_time_min']} min, {dest['headroom_pct']}% headroom).",
                     "location_name": dest["name"],
                     "lat": dest["location"][0],
                     "lng": dest["location"][1],
@@ -659,7 +776,9 @@ class FloodActionEngine:
         budget_usd: float = 100000.0,
         user_profile: str = "vehicle",
         time_horizon_hours: int = 0,
-        sar_features: Optional[List[Dict[str, Any]]] = None
+        sar_features: Optional[List[Dict[str, Any]]] = None,
+        sar_zone_id: Optional[str] = None,
+        sar_point: Optional[Tuple[float, float]] = None,
     ) -> Dict[str, Any]:
         """
         Main entry point for generating genuine flood-aware evacuation action plans.
@@ -673,7 +792,12 @@ class FloodActionEngine:
         horizon = int(time_horizon_hours) if time_horizon_hours in [0, 6, 12, 24] else 0
 
         # 1. Fetch live temporal hydrology and real OSM elements
-        assessment = self._fetch_latest_assessment(lat, lng, radius_km=radius_km, sar_features=sar_features)
+        sectors = self._sar_sectors(sar_features)
+        if (sar_zone_id is not None and sar_zone_id not in sectors) or ((sar_features or sar_point) and not sectors):
+            return {"status": "invalid", "error": "The selected SAR zone does not match a usable flood polygon in this scan."}
+        assessment = self._fetch_latest_assessment(
+            lat, lng, radius_km=radius_km, sar_features=[sector[2] for sector in sectors.values()] if sectors else None,
+        )
         if assessment.get("status") == "unavailable":
             return {
                 "status": "unavailable",
@@ -687,9 +811,21 @@ class FloodActionEngine:
         hazard_union, hazard_features = self._build_hazard_union(assessment, time_horizon_hours=horizon)
 
         # 2b. Extract genuine evacuation origin from inside the RED FLOODED POLYGONS
-        origin_lat, origin_lng, flood_origin_info, all_flood_origins = self._extract_flood_origin(
-            lat, lng, hazard_union, hazard_features, search_radius_km=radius_km * 3.0
-        )
+        sar_zone = None
+        if sectors:
+            if not sar_zone_id and sar_point:
+                clicked = Point(sar_point[1], sar_point[0])
+                sar_zone_id = next((key for key, (poly, _, _) in sectors.items() if poly.covers(clicked)), None)
+                if not sar_zone_id:
+                    return {"status": "invalid", "error": "The selected location is outside the SAR detections. Select a flood polygon."}
+            selected = sar_zone_id or max(sectors, key=lambda key: sectors[key][1]["area_km2"])
+            sar_zone, flood_origin_info, _ = sectors[selected]
+            origin_lat, origin_lng = flood_origin_info["location"]
+            all_flood_origins = [info for _, info, _ in sectors.values()]
+        else:
+            origin_lat, origin_lng, flood_origin_info, all_flood_origins = self._extract_flood_origin(
+                lat, lng, hazard_union, hazard_features, search_radius_km=radius_km * 3.0,
+            )
         logger.info(f"Evacuation Origin: [{origin_lat:.5f}, {origin_lng:.5f}] in {flood_origin_info.get('zone_name')} (is_inside_flood={flood_origin_info.get('is_inside_flood')})")
 
         # 3. Discover genuine shelters outside flood hazard
@@ -700,18 +836,23 @@ class FloodActionEngine:
         shelters = self._allocate_shelter_capacity(estimated_evacuees, raw_shelters, (origin_lat, origin_lng))
 
         # 5. Compute flood-aware primary & alternative routes with Copernicus DEM elevation
+        coverage = {} if sar_zone is not None else None
         routes = self._compute_route_set(
-            (origin_lat, origin_lng), shelters, hazard_union, profile=profile, time_horizon_hours=horizon
+            (origin_lat, origin_lng), shelters, hazard_union, profile=profile, time_horizon_hours=horizon,
+            sar_zone=sar_zone, coverage=coverage,
         )
 
         # Group routes by shelter destination
         destinations = []
         for s in shelters:
-            matching_routes = [r for r in routes if r.get("destination_shelter") == s["name"] or r.get("destination_id") == s.get("id")]
+            matching_routes = [r for r in routes if r.get("destination_id") == s.get("id") or
+                               (not r.get("destination_id") and r.get("destination_shelter") == s["name"])]
             if matching_routes:
                 primary = matching_routes[0]
                 alternatives = primary.get("alternatives", [])
             else:
+                if sar_zone is not None:
+                    continue
                 # Direct route fallback
                 s_lat, s_lng = s["location"]
                 direct_line = LineString([(origin_lng, origin_lat), (s_lng, s_lat)])
@@ -750,7 +891,10 @@ class FloodActionEngine:
         horizon_forecasts = self._build_multi_horizon_routes(origin_lat, origin_lng, shelters, assessment, profile)
 
         # 8. Tiered operational actions & resource deployment
-        tiers, all_actions = self._build_tiered_actions(origin_lat, origin_lng, budget, flow_ratio, elev, ranked_destinations)
+        tiers, all_actions = self._build_tiered_actions(
+            origin_lat, origin_lng, budget, flow_ratio, elev, ranked_destinations,
+            zone_name=flood_origin_info["name"] if sar_zone is not None else None,
+        )
 
         # 9. Build comprehensive GeoJSON layers
         all_geojson_features = []
@@ -831,6 +975,14 @@ class FloodActionEngine:
             "scan_center": {"lat": lat, "lng": lng},
             "flood_origin": flood_origin_info,
             "all_flood_origins": all_flood_origins,
+            "route_coverage": {
+                "selected_zone_id": flood_origin_info.get("id"),
+                "zone_count": len(sectors),
+                "status": "routes_found" if ranked_destinations else "no_mapped_route",
+                "reason": coverage.get("reason"),
+                "road_access": list(reversed(ranked_destinations[0]["primary_route"]["coordinates"][0])) if ranked_destinations else None,
+            } if sectors else None,
+            "institution_candidates": raw_shelters if sectors else None,
             "budget_usd": budget,
             "user_profile": profile,
             "time_horizon_hours": horizon,

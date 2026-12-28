@@ -270,12 +270,16 @@ class FloodAwareRouter:
     def load_road_network(
         self,
         bbox: Tuple[float, float, float, float],
-        profile: str = "vehicle"
+        profile: str = "vehicle",
+        *,
+        preserve_road_vertices: bool = False,
     ) -> nx.MultiDiGraph:
         """Load OSM road/path network as NetworkX graph for given bounding box and profile."""
         prof_cfg = ROUTING_PROFILES.get(profile, ROUTING_PROFILES["vehicle"])
         network_type = prof_cfg.get("network_type", "drive")
         cache_key = self._get_cache_key(bbox, profile=profile)
+        if preserve_road_vertices:
+            cache_key += "_all_road_vertices"
         if cache_key in self._graph_cache:
             logger.info(f"Using cached road network for {cache_key}")
             return self._graph_cache[cache_key]
@@ -291,8 +295,8 @@ class FloodAwareRouter:
             G = ox.graph_from_bbox(
                 bbox=(west, south, east, north),
                 network_type=network_type,
-                simplify=True,
-                retain_all=False,
+                simplify=not preserve_road_vertices,
+                retain_all=preserve_road_vertices,
                 truncate_by_edge=True
             )
 
