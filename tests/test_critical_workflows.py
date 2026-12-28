@@ -73,6 +73,41 @@ def osm(lat, lon, radius):
     return {'status': 'AVAILABLE', 'estimated_impervious_pct': 0}, None
 main.temporal_engine._fetch_osm_features = osm
 
+from shapely.geometry import box, mapping
+
+def sar_scene(lat, lng, extent_km):
+    if lat == 34:
+        return {'status': 'UNAVAILABLE', 'status_description': 'Fixture SAR unavailable'}
+    return {'status': 'AVAILABLE', 'scene_id': f'fixture-sar-{lat:g}',
+            'acquisition_time': '2026-12-27T23:37:00Z', 'data_freshness': 'RECENT'}
+
+def sar_inference(bbox, stac):
+    lat = round((bbox[1] + bbox[3]) / 2)
+    lng = (bbox[0] + bbox[2]) / 2
+    features = []
+    if lat != 32:
+        for offset in (0.001, 0.010):
+            geometry = box(lng + offset, lat + offset, lng + offset + 0.0001, lat + offset + 0.0001)
+            features.append({'type': 'Feature', 'geometry': mapping(geometry),
+                             'properties': {'area_km2': 0.0001, 'danger_level': 'Low', 'type': 'Flood'}})
+    return {'status': 'AVAILABLE', 'message': 'Fixture SAR analyzed', 'features': features,
+            'summary': {'total_flood_zones': len(features)}, 'flooded_area_km2': len(features) * 0.0001}
+
+def impact_osm(bbox, *, impact_matrix=False):
+    assert impact_matrix
+    lat = round((bbox[1] + bbox[3]) / 2)
+    lng = (bbox[0] + bbox[2]) / 2
+    offset = 0.00102 if lat == 30 else 0.014
+    building = box(lng + offset, lat + offset, lng + offset + 0.00006, lat + offset + 0.00006)
+    elements = [{'type': 'way', 'id': 1, 'tags': {'building': 'house'},
+                 'geometry': [{'lon': x, 'lat': y} for x, y in building.exterior.coords]}]
+    buildings, infra, places, roads = main.impact_assessor._parse_osm_elements([] if lat == 33 else elements)
+    return buildings, infra, places, lat != 33, 0 if lat == 33 else len(elements), roads
+
+main.fetch_sentinel1_stac_scene = sar_scene
+main.run_live_sentinel1_inference = sar_inference
+main.impact_assessor._fetch_live_osm = impact_osm
+
 def hazard(*args, **kwargs):
     return {'geojson': {'type': 'FeatureCollection', 'features': []}}
 main.hazard_generator.generate_spatial_hazard = hazard
@@ -249,6 +284,54 @@ def test_forecast_and_mesh_outages(stack):
     assert scan.json()["summary"]["grid_cells_unavailable"] > 0
     assert scan.json()["summary"]["global_average_risk_score"] is None
     assert db.global_mesh_alert_candidates.count_documents({}) == 0
+
+
+def test_impact_matrix_uses_matching_sar_and_checks_actual_overlaps(stack):
+    base, _, _ = stack
+    target = {"lat": 30, "lng": 91}
+    sar = post(base, "sar/multiscale", target)
+    assert sar.status_code == 200, sar.text
+    response = post(base, "impact/multiscale", {**target, "estimated_depth_m": 1.5})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "partial"
+    assert result["sar_evidence"]["scene_id"] == "fixture-sar-30"
+    assert result["sar_evidence"]["reused_scan"] is True
+    assert result["impact_status"] == "MAPPED_ASSETS_EXPOSED"
+    assert result["combined_summary"]["total_flooded_buildings"] == 1
+    assert result["combined_summary"]["total_economic_loss_usd"] > 0
+    assert result["combined_summary"]["total_economic_loss_usd"] == pytest.approx(
+        sum(result["combined_summary"]["loss_breakdown"].values())
+    )
+    assert result["risk_assessment"]["vulnerability"]["depth_m"] == 1.5
+    assert len(result["priority_zones"]) == 1
+    assert result["priority_zones"][0]["area_km2"] > 0
+    assert [stage["coverage_status"] for stage in result["stages"]] == [
+        "ASSESSED", "ASSESSED", "OUTSIDE_SAR_COVERAGE", "OUTSIDE_SAR_COVERAGE",
+    ]
+    assert "cumulative_total" not in result["stages"][2]
+
+
+def test_impact_matrix_distinguishes_missing_inputs_and_zero_overlap(stack):
+    base, _, _ = stack
+    for lat, expected in (
+        (31, "NO_MAPPED_ASSET_OVERLAP"), (32, "NO_INUNDATION_DETECTED"),
+        (33, "EXPOSURE_UNAVAILABLE"), (34, "unavailable"),
+    ):
+        response = post(base, "impact/multiscale", {"lat": lat, "lng": 91})
+        body = response.json()
+        assert response.status_code == (503 if lat == 34 else 200), body
+        if lat == 34:
+            assert body["status"] == expected and "combined_summary" not in body
+            continue
+        assert body["impact_status"] == expected
+        assert body["sar_evidence"]["scene_id"] == f"fixture-sar-{lat}"
+        assert not body["sar_evidence"]["reused_scan"]
+        assert body["priority_zones"] == []
+        assert body["combined_summary"]["total_flooded_buildings"] == (None if lat == 33 else 0)
+        if lat == 32:
+            again = post(base, "impact/multiscale", {"lat": lat, "lng": 91}).json()
+            assert again["sar_evidence"]["reused_scan"] and again["impact_status"] == expected
 
 
 def candidate(candidate_id, **updates):

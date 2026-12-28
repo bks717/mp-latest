@@ -2274,7 +2274,7 @@
             <!-- Impact Assessment Multi-Scale Section -->
             <section id="impact-section" class="panel-section">
                 <div class="section-label">Target Footprint & Flood Depth</div>
-                <p class="hint">Live spatial impact evaluation combining OpenStreetMap Overpass physical building footprints, demographic density exposure, and FEMA Hazus structural depth-damage curves across 4 spatial extents.</p>
+                <p class="hint">Uses the Sentinel-1 scan for this target to estimate which mapped buildings, facilities, and roads may be affected.</p>
 
                 <div class="coord-grid">
                     <input type="number" id="impactLat" class="field" placeholder="Lat" step="any">
@@ -2283,7 +2283,7 @@
                 </div>
 
                 <div style="display:flex; gap:8px; margin-top:6px; align-items:center;">
-                    <label style="font-size:11px; color:var(--text-1); white-space:nowrap;">Est. Inundation Depth:</label>
+                    <label style="font-size:11px; color:var(--text-1); white-space:nowrap;">Scenario depth</label>
                     <select id="impactDepthSelect" class="field" style="flex:1;">
                         <option value="0.5">0.5 m (Shallow Waterlogging)</option>
                         <option value="1.0" selected>1.0 m (Moderate Inundation)</option>
@@ -2316,7 +2316,7 @@
                 </div>
 
                 <button id="impactMultiScaleBtn" class="btn btn-primary" style="margin-top:8px; width:100%;" onclick="runMultiScaleImpactAssessment()">
-                    📊 Run Multi-Scale Impact Assessment (5×5 → 50×50 km)
+                    📊 Run Impact Assessment
                 </button>
 
                 <div class="loader" id="impact-loader">
@@ -2336,7 +2336,7 @@
                         <div class="stat">
                             <div><span class="num" id="impact-population">0</span></div>
                             <div class="cap">Exposed Pop.</div>
-                            <div id="impact-pop-basis" style="font-size:9px; color:var(--text-2); margin-top:2px;">UN-Habitat (3.8/hh)</div>
+                            <div id="impact-pop-basis" style="font-size:9px; color:var(--text-2); margin-top:2px;">Estimated</div>
                         </div>
                         <div class="stat">
                             <div><span class="num" id="impact-infra">0</span></div>
@@ -2355,9 +2355,9 @@
                         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
                             <div>
                                 <span style="font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:0.07em; color:var(--text-1);">Scientific Disaster Risk Assessment</span>
-                                <div id="impact-risk-title" style="font-size:13px; font-weight:700; color:var(--text-0); margin-top:2px;">BASELINE (Dry Ground) · Score: 0.0 / 100</div>
+                                <div id="impact-risk-title" style="font-size:13px; font-weight:700; color:var(--text-0); margin-top:2px;">Assessment pending</div>
                             </div>
-                            <span id="impact-risk-badge" class="metric-status-pill available">NORMAL</span>
+                            <span id="impact-risk-badge" class="metric-status-pill warning">PENDING</span>
                         </div>
 
                         <!-- 3-Pillar Breakdown: Hazard, Exposure, Vulnerability -->
@@ -2410,8 +2410,7 @@
                     <!-- Priority Evacuation Zones -->
                     <div id="priority-zones" style="margin-top: 14px;">
                         <div class="section-label" style="display:flex; justify-content:space-between; align-items:center;">
-                            <span>Priority Evacuation Zones (Centroid Ranked)</span>
-                            <span style="font-size:10px; color:var(--risk-critical);">Consequence Ranked</span>
+                            <span>Priority Zones by Mapped Exposure</span>
                         </div>
                         <div class="history-list" id="priority-list" style="max-height:200px; overflow-y:auto; margin-top:6px;"></div>
                     </div>
@@ -2419,13 +2418,12 @@
                     <!-- Live Provenance Metadata Card -->
                     <div style="background:var(--bg-2); border:1px solid var(--border-base); border-radius:var(--radius-sm); padding:10px; margin-top:10px; font-size:11px; line-height:1.5;">
                         <div style="font-weight:700; color:var(--text-0); margin-bottom:4px; display:flex; justify-content:space-between;">
-                            <span>🏛️ Methodological Provenance & Audit Standard</span>
-                            <span style="color:#10b981;">✓ 100% Authentic Data</span>
+                            <span>Data Sources & Assumptions</span>
                         </div>
-                        <div style="color:var(--text-1);">• <b>Physical Exposure:</b> OpenStreetMap Live Overpass (genuine building footprints & highway lines)</div>
+                        <div style="color:var(--text-1);">• <b>Physical Exposure:</b> OpenStreetMap building footprints, facilities, and roads via Overpass</div>
                         <div style="color:var(--text-1);">• <b>Vulnerability Function:</b> FEMA Hazus-MH Eq 5.2 Depth-Damage Vulnerability Curves</div>
-                        <div style="color:var(--text-1);">• <b>Demographic Model:</b> UN-Habitat 3.8 occupants/household calibrated with WorldPop 100m</div>
-                        <div style="color:var(--text-1);">• <b>Risk Assessment:</b> UNDRR Risk Formulation: <i>Risk = 100 × Hazard × (0.50 Exposure + 0.50 Vulnerability)</i></div>
+                        <div style="color:var(--text-1);">• <b>Demographic Model:</b> Population estimated from mapped exposure and available demographics</div>
+                        <div style="color:var(--text-1);">• <b>Risk Assessment:</b> Project scoring formula <i>Risk = 100 × Hazard × (0.50 Exposure + 0.50 Vulnerability)</i></div>
                         <div id="impact-live-source" style="color:#38bdf8; font-size:10px; margin-top:4px;">• <b>Satellite Flood Extent:</b> Sentinel-1 SAR Radar Active Observation</div>
                         <div id="impact-data-provenance" style="margin-top:6px;"></div>
                         <div id="impact-gdacs-history" style="margin-top:6px; display:none;"></div>
@@ -3022,8 +3020,8 @@ function switchTab(id) {
         } else if (id === 'impact') {
             const latIn = document.getElementById('impactLat');
             const lngIn = document.getElementById('impactLng');
-            if (latIn) latIn.value = curLat.toFixed(4);
-            if (lngIn) lngIn.value = curLng.toFixed(4);
+            if (latIn) latIn.value = String(curLat);
+            if (lngIn) lngIn.value = String(curLng);
         } else if (id === 'action') {
             const latIn = document.getElementById('actionLat');
             const lngIn = document.getElementById('actionLng');
@@ -3405,8 +3403,8 @@ function syncImpactCoordsFromMap() {
     }
     const latIn = document.getElementById('impactLat');
     const lngIn = document.getElementById('impactLng');
-    if (latIn) latIn.value = lat.toFixed(4);
-    if (lngIn) lngIn.value = lng.toFixed(4);
+    if (latIn) latIn.value = String(lat);
+    if (lngIn) lngIn.value = String(lng);
     setTarget(lat, lng, false);
     toast(`Impact coordinates synchronized to [${lat.toFixed(4)}, ${lng.toFixed(4)}]`, 'ok');
 }
@@ -3425,8 +3423,8 @@ async function runMultiScaleImpactAssessment(evt) {
     }
     const latIn = document.getElementById('impactLat');
     const lngIn = document.getElementById('impactLng');
-    if (latIn) latIn.value = lat.toFixed(4);
-    if (lngIn) lngIn.value = lng.toFixed(4);
+    if (latIn) latIn.value = String(lat);
+    if (lngIn) lngIn.value = String(lng);
 
     setTarget(lat, lng, true);
 
@@ -3441,356 +3439,159 @@ async function runMultiScaleImpactAssessment(evt) {
     const tbody = document.getElementById('impact-matrix-tbody');
     const priList = document.getElementById('priority-list');
 
-    if (btn) btn.disabled = true;
-    if (loader) loader.classList.add('show');
-    if (badge) { badge.textContent = 'STAGE 1/4'; badge.className = 'metric-status-pill warning'; }
-    if (statusEl) statusEl.textContent = 'Querying live OpenStreetMap Overpass & FEMA damage curves...';
+    const number = value => value == null ? '—' : Number(value).toLocaleString();
+    const score = (value, digits = 1) => value == null ? '—' : Number(value).toFixed(digits);
+    const money = value => value == null ? '—' : new Intl.NumberFormat('en-US', {
+        style: 'currency', currency: 'USD', maximumFractionDigits: 0
+    }).format(value);
+    const write = (id, text) => { document.getElementById(id).textContent = text; };
+    const setBadge = (label, style) => {
+        badge.textContent = label;
+        badge.className = 'metric-status-pill ' + style;
+    };
 
-    // Reset stage badges
-    for (let i = 0; i < 4; i++) {
-        const b = document.getElementById(`impact-stage-${i}`);
-        if (b) {
-            b.classList.remove('active', 'completed');
-            if (i === 0) b.classList.add('active');
-        }
-    }
-    if (pbar) pbar.style.width = '25%';
-    if (statusBanner) statusBanner.textContent = 'Evaluating Stage 1/4: 5×5 km Core Reach physical assets...';
-    if (tbody) tbody.innerHTML = '';
+    btn.disabled = true;
+    loader.classList.add('show');
+    summaryCard.style.display = 'none';
+    tbody.replaceChildren();
+    priList.replaceChildren();
     impactMultiscaleLayers.clearLayers();
+    pbar.style.width = '25%';
+    setBadge('ASSESSING', 'warning');
+    statusBanner.textContent = 'Checking the Sentinel-1 scan for this target and retrieving mapped assets.';
+    statusEl.textContent = 'Building the SAR impact report…';
+    for (let i = 0; i < 4; i++) {
+        document.getElementById(`impact-stage-${i}`).classList.remove('active', 'completed');
+    }
 
     try {
-        const sarFeatures = (window.floodwatchSharedContext?.geojson?.features) || (lastFloodData?.features) || [];
         const res = await fetch('/api/impact/multiscale', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ lat, lng, estimated_depth_m: depth, sar_features: sarFeatures })
+            body: JSON.stringify({ lat, lng, estimated_depth_m: depth })
         });
         const data = await res.json();
-        if (data.error) throw new Error(data.error);
+        if (!res.ok || !['success', 'partial'].includes(data.status)) {
+            throw new Error(data.error || 'Impact assessment unavailable.');
+        }
 
-        const stages = data.stages || [];
-        const bboxColors = ['#f59e0b', '#f97316', '#ef4444', '#dc2626'];
-        if (summaryCard) summaryCard.style.display = 'block';
-
-        // PROGRESSIVE STAGE-BY-STAGE VISUALIZATION
-        for (let i = 0; i < stages.length; i++) {
-            const st = stages[i];
-            const km = st.extent_km;
-            const geo = st.area_metrics || {};
-            const ann = st.annular_ring_new || {};
-            const cum = st.cumulative_total || {};
-            const riskObj = st.scientific_risk_assessment || {};
-            const hObj = riskObj.hazard || {};
-            const eObj = riskObj.exposure || {};
-            const vObj = riskObj.vulnerability || {};
-            const rObj = riskObj.impact_risk || {};
-
-            if (pbar) pbar.style.width = `${((i + 1) / stages.length) * 100}%`;
-            for (let bIdx = 0; bIdx < 4; bIdx++) {
-                const b = document.getElementById(`impact-stage-${bIdx}`);
-                if (b) {
-                    if (bIdx < i) { b.classList.remove('active'); b.classList.add('completed'); }
-                    else if (bIdx === i) { b.classList.add('active'); b.classList.remove('completed'); }
-                    else { b.classList.remove('active', 'completed'); }
-                }
-            }
-            if (badge) {
-                badge.textContent = i === stages.length - 1 ? 'COMPLETED' : `STAGE ${i + 1}/4`;
-                badge.className = i === stages.length - 1 ? 'metric-status-pill available' : 'metric-status-pill warning';
-            }
-
-            const areaTotStr = geo.total_analyzed_area_km2 ? `${geo.total_analyzed_area_km2.toFixed(1)}` : `${km * km}`;
-            if (statusBanner) {
-                statusBanner.textContent = `Stage ${i + 1}/4 (${km}×${km} km): Evaluated ${ann.surveyed_buildings || 0} new structures (${cum.surveyed_buildings || 0} cumulative surveyed). Risk Score: ${(rObj.risk_score || 0).toFixed(1)}/100.`;
-            }
-
-            if (st.bbox) {
-                const b = st.bbox;
-                const rect = L.rectangle([[b[1], b[0]], [b[3], b[2]]], {
-                    color: bboxColors[i] || '#f59e0b',
-                    weight: 2,
-                    fillOpacity: 0.03,
-                    dashArray: '3,3'
-                }).addTo(impactMultiscaleLayers);
-                rect.bindTooltip(`Impact Scope: ${km}×${km} km (${cum.flooded_buildings || 0} flooded / ${cum.surveyed_buildings || 0} surveyed bldgs)`, { sticky: true });
-                map.fitBounds([[b[1], b[0]], [b[3], b[2]]], { padding: [30, 30] });
-            }
-
-            const lossVal = (cum.estimated_economic_loss_usd || 0) > 1_000_000
-                ? `$${((cum.estimated_economic_loss_usd || 0) / 1_000_000).toFixed(2)}M`
-                : `$${Math.round(cum.estimated_economic_loss_usd || 0).toLocaleString()}`;
-
-            const rScore = rObj.risk_score || 0.0;
-            const rCat = rObj.risk_category || 'NORMAL';
-            const rColor = rScore >= 75 ? '#ef4444' : (rScore >= 50 ? '#f97316' : (rScore >= 25 ? '#f59e0b' : (rScore > 0 ? '#38bdf8' : '#10b981')));
-
+        const bounds = bbox => [[bbox[1], bbox[0]], [bbox[3], bbox[2]]];
+        for (const stage of data.stages) {
+            const covered = stage.coverage_status !== 'OUTSIDE_SAR_COVERAGE';
+            const assessed = stage.coverage_status === 'ASSESSED';
+            const stageBadge = document.getElementById(`impact-stage-${stage.stage_idx}`);
+            stageBadge.classList.toggle('completed', assessed);
+            stageBadge.title = assessed ? 'Assessed within SAR coverage' : covered ? 'OSM inventory unavailable' : 'Outside SAR footprint';
             const tr = document.createElement('tr');
             tr.style.borderBottom = '1px solid var(--border-base)';
-            tr.style.cursor = 'pointer';
-            tr.style.transition = 'background 0.15s ease';
-            tr.onmouseenter = () => tr.style.background = 'var(--bg-3)';
-            tr.onmouseleave = () => tr.style.background = 'transparent';
-            tr.onclick = () => {
-                if (st.bbox) {
-                    map.fitBounds([[st.bbox[1], st.bbox[0]], [st.bbox[3], st.bbox[2]]], { padding: [40, 40] });
-                }
-            };
-
-            tr.innerHTML = `
-                <td style="padding:6px 8px; font-weight:600; color:var(--text-0);">
-                    ${km}×${km} km <span style="font-size:9.5px; color:var(--text-2);">(${areaTotStr} km²)</span>
-                </td>
-                <td style="padding:6px 8px; font-weight:600; color:#38bdf8; font-size:10px;">
-                    ${(hObj.hazard_index || 0).toFixed(2)}
-                </td>
-                <td style="padding:6px 8px; font-weight:600; color:#f59e0b; font-size:10px;">
-                    ${(eObj.exposure_index || 0).toFixed(2)}
-                </td>
-                <td style="padding:6px 8px; font-weight:600; color:#ef4444; font-size:10px;">
-                    ${(vObj.vulnerability_index || 0).toFixed(2)}
-                </td>
-                <td style="padding:6px 8px; font-weight:700; color:${(cum.flooded_buildings || 0) > 0 ? '#ef4444' : 'var(--text-1)'};">
-                    ${cum.flooded_buildings || 0} <span style="font-size:9.5px; font-weight:normal; color:var(--text-2);">/ ${cum.surveyed_buildings || 0}</span>
-                </td>
-                <td style="padding:6px 8px; color:var(--text-0); font-weight:600;">
-                    ${(cum.population_exposed || 0).toLocaleString()}
-                </td>
-                <td style="padding:6px 8px; color:#f59e0b; font-weight:600;">
-                    ${cum.critical_infrastructure_count || 0}
-                </td>
-                <td style="padding:6px 8px; text-align:right; font-weight:700; color:#38bdf8;">${lossVal}</td>
-                <td style="padding:6px 8px; text-align:center;">
-                    <span style="display:inline-block; padding:2px 6px; border-radius:10px; font-size:9.5px; font-weight:700; background:rgba(${rScore >= 50 ? '239,68,68,0.15' : '16,185,129,0.15'}); color:${rColor};">
-                        ${rScore.toFixed(1)}
-                    </span>
-                </td>
-            `;
-            tbody.appendChild(tr);
-
-            if (i < stages.length - 1) {
-                await sleep(350);
-            }
-        }
-
-        // Populate top metrics
-        const comb = data.combined_summary || {};
-        const macroRisk = data.risk_assessment || {};
-        const macroH = macroRisk.hazard || {};
-        const macroE = macroRisk.exposure || {};
-        const macroV = macroRisk.vulnerability || {};
-        const macroR = macroRisk.impact_risk || {};
-
-        document.getElementById('impact-buildings').textContent = (comb.total_flooded_buildings || 0).toLocaleString();
-        const bldgsSub = document.getElementById('impact-surveyed-bldgs');
-        if (bldgsSub) bldgsSub.textContent = `${(comb.total_surveyed_buildings || 0).toLocaleString()} surveyed baseline`;
-
-        document.getElementById('impact-population').textContent = (comb.total_population_exposed || 0).toLocaleString();
-        document.getElementById('impact-infra').textContent = (comb.total_critical_infrastructure || 0).toLocaleString();
-
-        const lossValFinal = (comb.total_economic_loss_usd || 0) > 1_000_000
-            ? `$${((comb.total_economic_loss_usd || 0) / 1_000_000).toFixed(2)}M`
-            : `$${Math.round(comb.total_economic_loss_usd || 0).toLocaleString()}`;
-        document.getElementById('impact-loss').textContent = lossValFinal;
-
-        // Scientific Risk Assessment Card
-        const rScoreFinal = macroR.risk_score != null ? macroR.risk_score : 0.0;
-        const rCatFinal = macroR.risk_category || 'BASELINE (Dry Ground)';
-        const rTitleEl = document.getElementById('impact-risk-title');
-        const rBadgeEl = document.getElementById('impact-risk-badge');
-
-        if (rTitleEl) rTitleEl.textContent = `${rCatFinal} · Score: ${rScoreFinal.toFixed(1)} / 100`;
-        if (rBadgeEl) {
-            rBadgeEl.textContent = rScoreFinal >= 75 ? 'CRITICAL' : (rScoreFinal >= 50 ? 'HIGH' : (rScoreFinal >= 25 ? 'MODERATE' : (rScoreFinal > 0 ? 'LOW' : 'NORMAL')));
-            rBadgeEl.className = rScoreFinal >= 50 ? 'metric-status-pill error' : (rScoreFinal >= 25 ? 'metric-status-pill warning' : 'metric-status-pill available');
-        }
-
-        const hValEl = document.getElementById('impact-h-val');
-        if (hValEl) hValEl.innerHTML = `${(macroH.hazard_index || 0).toFixed(2)} <span style="font-size:9px; font-weight:normal; color:var(--text-2);">(${macroH.hazard_level || 'None'})</span>`;
-        const eValEl = document.getElementById('impact-e-val');
-        if (eValEl) eValEl.innerHTML = `${(macroE.exposure_index || 0).toFixed(2)} <span style="font-size:9px; font-weight:normal; color:var(--text-2);">(${macroE.exposure_level || 'None'})</span>`;
-        const vValEl = document.getElementById('impact-v-val');
-        if (vValEl) vValEl.innerHTML = `${(macroV.vulnerability_index || 0).toFixed(2)} <span style="font-size:9px; font-weight:normal; color:var(--text-2);">(${macroV.vulnerability_level || 'None'})</span>`;
-
-        // Update live source annotation
-        const liveSourceEl = document.getElementById('impact-live-source');
-        if (liveSourceEl && data.data_provenance) {
-            liveSourceEl.innerHTML = `• <b>Flood Hazard Delineation:</b> ${data.data_provenance.flood_observations || 'Sentinel-1 SAR Radar Active Overpass'}`;
-        }
-
-        // ── Data Provenance & Quality Panel ──
-        const provEl = document.getElementById('impact-data-provenance');
-        if (provEl && data.data_provenance) {
-            const prov = data.data_provenance;
-            const dq = prov.data_quality || {};
-            const obs = (dq.observed || []).length;
-            const mod = (dq.modelled_reanalysis || []).length;
-            const fct = (dq.forecast || []).length;
-            const sat = (dq.satellite_derived || []).length;
-            const est = (dq.estimated || []).length;
-            const unav = (dq.unavailable || []).length;
-
-            // Build source detail HTML
-            let sourcesHtml = '';
-            if (prov.sources) {
-                for (const [key, src] of Object.entries(prov.sources)) {
-                    const availCls = src.available ? 'text-success' : 'text-danger';
-                    const availTxt = src.available ? 'AVAILABLE' : 'UNAVAILABLE';
-                    sourcesHtml += `
-                        <div style="font-size:9px; margin:3px 0; padding:4px; background:var(--bg-2); border-radius:3px;">
-                            <strong style="color:var(--text-0);">${key.replace(/_/g, ' ')}:</strong>
-                            <span style="${availCls};">${availTxt}</span>
-                            <span style="color:var(--text-2); font-size:8px;"> (${src.data_type || 'unknown'})</span><br>
-                            <span style="color:var(--text-2); font-size:8px;">${src.note || ''}</span>
-                            ${src.retrieved_at_utc ? `<br><span style="color:var(--text-2); font-size:8px;">Retrieved: ${new Date(src.retrieved_at_utc).toLocaleString()}</span>` : ''}
-                        </div>`;
-                }
-            }
-
-            provEl.innerHTML = `
-                <div style="margin-top:8px; padding:10px; background:var(--bg-2); border:1px solid var(--border-base); border-radius:var(--radius-sm);">
-                    <div style="font-weight:700; color:var(--text-0); margin-bottom:6px; font-size:11px; text-transform:uppercase; letter-spacing:0.05em;">Data Provenance & Quality</div>
-                    <div style="font-size:9px; margin-bottom:6px;">
-                        <span style="color:#38bdf8;">● Observed: ${obs}</span> &nbsp;
-                        <span style="color:#f59e0b;">● Modelled: ${mod}</span> &nbsp;
-                        <span style="color:#3b82f6;">● Forecast: ${fct}</span> &nbsp;
-                        <span style="color:#06b6d4;">● Satellite: ${sat}</span> &nbsp;
-                        <span style="color:#f43f5e;">● Unavailable: ${unav}</span>
-                    </div>
-                    <div style="font-size:9px; color:var(--text-1); margin-bottom:6px;">
-                        <strong>Sources:</strong><br>${sourcesHtml || '<em>No source details available</em>'}
-                    </div>
-                    ${prov.limitations && prov.limitations.length > 0 ? `
-                    <div style="font-size:9px; color:#f59e0b; margin-top:6px;">
-                        <strong>⚠ Limitations:</strong><br>
-                        ${prov.limitations.map(l => `• ${l}`).join('<br>')}
-                    </div>` : ''}
-                    <div style="font-size:8px; color:var(--text-2); margin-top:6px;">
-                        Assessment generated: ${new Date(prov.assessment_timestamp_utc || Date.now()).toLocaleString()}
-                    </div>
-                </div>`;
-        }
-
-        // ── GDACS Historical Events Panel ──
-        const gdacsEl = document.getElementById('impact-gdacs-history');
-        if (gdacsEl && data.gdacs_historical_events && data.gdacs_historical_events.length > 0) {
-            const events = data.gdacs_historical_events.slice(0, 5);
-            gdacsEl.innerHTML = `
-                <div style="margin-top:8px; padding:10px; background:var(--bg-2); border:1px solid var(--border-base); border-radius:var(--radius-sm);">
-                    <div style="font-weight:700; color:var(--text-0); margin-bottom:6px; font-size:11px; text-transform:uppercase; letter-spacing:0.05em;">Historical Flood Events (GDACS Archive, 90-day)</div>
-                    ${events.map(e => `
-                        <div style="font-size:9px; margin:3px 0; padding:4px; background:var(--bg-3); border-radius:3px; border-left:3px solid #f59e0b;">
-                            <strong>${e.eventname || 'Unnamed Event'}</strong> (${e.country || 'Unknown'})<br>
-                            <span style="color:var(--text-2);">${e.alertlevel || 'Unknown'} alert · ${e.fromdate || 'Unknown'} to ${e.todate || 'Unknown'} · ~${e.distance_km || '?'}km away</span>
-                        </div>`).join('')}
-                    ${data.gdacs_historical_events.length > 5 ? `<div style="font-size:8px; color:var(--text-2); margin-top:4px;">+ ${data.gdacs_historical_events.length - 5} more events...</div>` : ''}
-                </div>`;
-            gdacsEl.style.display = 'block';
-        } else if (gdacsEl) {
-            gdacsEl.style.display = 'none';
-        }
-
-        // Priority evacuation zones
-        if (priList) {
-            priList.innerHTML = '';
-            const pz = data.priority_zones || [];
-            if (pz.length === 0) {
-                priList.innerHTML = '<div style="color:var(--text-2); font-size:11px; padding:8px; text-align:center;">✓ Zero structural breaches or critical clusters detected in target footprint. All surveyed structures situated on safe baseline ground.</div>';
+            const scale = tr.insertCell();
+            scale.textContent = `${stage.extent_km}×${stage.extent_km} km`;
+            if (!covered) {
+                const cell = tr.insertCell();
+                cell.colSpan = 8;
+                cell.textContent = 'Outside SAR footprint';
+                cell.style.color = 'var(--text-2)';
             } else {
-                pz.forEach((z, idx) => {
-                    const c = z.centroid || {};
-                    const latC = c.lat != null ? c.lat.toFixed(4) : lat.toFixed(4);
-                    const lngC = c.lng != null ? c.lng.toFixed(4) : lng.toFixed(4);
-                    const item = document.createElement('div');
-                    item.className = 'history-item';
-                    item.style.padding = '8px 10px';
-                    item.style.marginBottom = '6px';
-                    item.style.cursor = 'pointer';
-                    item.onclick = () => {
-                        if (c.lat != null && c.lng != null) {
-                            map.flyTo([c.lat, c.lng], 14, { duration: 1.0 });
-                        }
-                    };
-
-                    const facilitiesStr = (z.named_facilities && z.named_facilities.length > 0)
-                        ? `<div style="font-size:9.5px; color:#38bdf8; margin-top:2px;">🏛️ Facilities: ${z.named_facilities.join(', ')}</div>`
-                        : '';
-                    const placesStr = (z.nearby_places && z.nearby_places.length > 0)
-                        ? `<span style="font-size:9.5px; color:var(--text-2);"> · near ${z.nearby_places.join(', ')}</span>`
-                        : '';
-
-                    item.innerHTML = `
-                        <div style="display:flex; justify-content:space-between; align-items:center;">
-                            <span style="font-weight:700; color:var(--risk-critical); font-size:11px;">⚠️ ${z.zone_id || 'Zone ' + (idx + 1)} (${z.area_km2 || 0} km²)</span>
-                            <span class="chip ${z.danger_level === 'Critical' ? 'chip-critical' : 'chip-warning'}" style="font-size:9.5px;">Priority ${idx + 1}</span>
-                        </div>
-                        <div style="font-size:10.5px; color:var(--text-1); margin-top:2px;">
-                            ${z.evacuation_urgency || 'Immediate Action Required'} · <b>${z.people_to_evacuate || z.population_at_risk || 0}</b> residents at risk (${z.buildings_affected || 0} bldgs)
-                        </div>
-                        ${facilitiesStr}
-                        <div style="font-size:10px; color:var(--text-2); margin-top:2px;">
-                            Centroid: ${latC}°, ${lngC}°${placesStr} · ${z.lead_threat || 'Flood inundation'}
-                        </div>
-                    `;
-                    priList.appendChild(item);
-                });
-            }
-        }
-
-        // Add priority markers to map
-        (data.priority_zones || []).forEach((z, idx) => {
-            const c = z.centroid || {};
-            if (c.lat != null && c.lng != null) {
-                const marker = L.circleMarker([c.lat, c.lng], {
-                    radius: 7,
-                    color: '#ef4444',
-                    weight: 2,
-                    fillColor: '#ef4444',
-                    fillOpacity: 0.75
+                const cum = stage.cumulative_total;
+                const risk = stage.scientific_risk_assessment;
+                for (const value of [
+                    score(risk.hazard?.hazard_index, 2), score(risk.exposure?.exposure_index, 2),
+                    score(risk.vulnerability?.vulnerability_index, 2),
+                    assessed ? `${number(cum.flooded_buildings)} / ${number(cum.surveyed_buildings)}` : '—',
+                    number(cum.population_exposed), number(cum.critical_infrastructure_count),
+                    money(cum.estimated_economic_loss_usd), score(risk.impact_risk?.risk_score),
+                ]) {
+                    tr.insertCell().textContent = value;
+                }
+                const rectangle = L.rectangle(bounds(stage.bbox), {
+                    color: '#f59e0b', weight: 2, fillOpacity: 0.03, dashArray: '3,3'
                 }).addTo(impactMultiscaleLayers);
-
-                const facText = (z.named_facilities && z.named_facilities.length > 0)
-                    ? `<br>Facilities: <b>${z.named_facilities.join(', ')}</b>`
-                    : '';
-
-                marker.bindPopup(`
-                    <div style="font-size:11px; line-height:1.4;">
-                        <b style="color:#ef4444;">Priority Evacuation ${z.zone_id || 'Zone ' + (idx + 1)}</b><br>
-                        Population at Risk: <b>${z.people_to_evacuate || z.population_at_risk || 0}</b><br>
-                        Affected Structures: <b>${z.buildings_affected || 0}</b><br>
-                        Threat: <b>${z.lead_threat || 'Flood inundation'}</b>
-                        ${facText}
-                    </div>
-                `);
+                rectangle.bindTooltip(`${stage.extent_km}×${stage.extent_km} km · ${assessed ? 'SAR impact scope' : 'OSM unavailable'}`);
+                tr.style.cursor = 'pointer';
+                tr.onclick = () => map.fitBounds(bounds(stage.bbox), {padding: [30, 30]});
             }
-        });
-
-        for (let i = 0; i < 4; i++) {
-            const b = document.getElementById(`impact-stage-${i}`);
-            if (b) { b.classList.remove('active'); b.classList.add('completed'); }
+            tbody.appendChild(tr);
         }
-        if (badge) { badge.textContent = 'COMPLETED'; badge.className = 'metric-status-pill available'; }
-        if (statusBanner) statusBanner.textContent = `✅ Multi-scale assessment complete. Evaluated ${comb.total_surveyed_buildings || 0} structures across 5×5 → 50×50 km. Risk Score: ${rScoreFinal.toFixed(1)}/100 (${rCatFinal}).`;
-        if (statusEl) statusEl.textContent = '✅ Authentic geospatial impact analysis complete.';
-        toast(`Impact Matrix Complete: Score ${rScoreFinal.toFixed(1)}/100 (${rCatFinal})`, 'ok');
+        tbody.querySelectorAll('td').forEach(cell => { cell.style.padding = '6px 8px'; });
+        map.fitBounds(bounds(data.sar_evidence.bbox), {padding: [30, 30]});
 
-        for (let i = 0; i < 4; i++) {
-            const b = document.getElementById(`impact-stage-${i}`);
-            if (b) { b.classList.remove('active'); b.classList.add('completed'); }
+        const totals = data.combined_summary;
+        const risk = data.risk_assessment;
+        const osmAvailable = data.coverage.osm_available;
+        const extent = data.coverage.assessment_extent_km;
+        const rValue = risk.impact_risk.risk_score;
+        const rTitle = risk.impact_risk.risk_category;
+        write('impact-buildings', number(totals.total_flooded_buildings));
+        write('impact-surveyed-bldgs', osmAvailable ? `${number(totals.total_surveyed_buildings)} OSM footprints` : 'OSM unavailable');
+        write('impact-population', number(totals.total_population_exposed));
+        write('impact-infra', number(totals.total_critical_infrastructure));
+        write('impact-infra-types', 'Mapped facilities');
+        write('impact-loss', money(totals.total_economic_loss_usd));
+        write('impact-risk-title', rValue == null ? rTitle : `${rTitle} · Score ${score(rValue)} / 100`);
+        write('impact-risk-badge', rValue == null ? 'UNAVAILABLE' : rValue >= 75 ? 'CRITICAL' : rValue >= 50 ? 'HIGH' : rValue >= 25 ? 'MODERATE' : rValue > 0 ? 'LOW' : '0.0 / 100');
+        document.getElementById('impact-risk-badge').className = 'metric-status-pill ' + (
+            rValue >= 50 ? 'error' : rValue == null || rValue >= 25 ? 'warning' : 'available'
+        );
+        write('impact-h-val', score(risk.hazard?.hazard_index, 2));
+        write('impact-h-sub', `${number(totals.total_inundation_area_km2)} km² potential inundation`);
+        write('impact-e-val', score(risk.exposure?.exposure_index, 2));
+        write('impact-v-val', score(risk.vulnerability?.vulnerability_index, 2));
+        write('impact-v-sub', `Damage estimates at ${data.depth_m} m scenario depth`);
+
+        const pass = data.sar_evidence.acquisition_time;
+        write('impact-live-source', `Sentinel-1 SAR · ${pass ? pass.slice(0, 19).replace('T', ' ') + ' UTC' : 'Capture time unavailable'} · ${data.sar_evidence.reused_scan ? 'Reused matching scan' : 'Scanned selected target'}`);
+        write('impact-data-provenance', (data.data_provenance?.limitations || []).join(' '));
+        const history = document.getElementById('impact-gdacs-history');
+        const events = data.gdacs_historical_events || [];
+        history.textContent = events.length ? `Nearby GDACS archive events · ${events.slice(0, 5).map(e => e.eventname || 'Unnamed event').join(', ')}` : '';
+        history.style.display = events.length ? 'block' : 'none';
+
+        if (!data.priority_zones.length) {
+            priList.textContent = osmAvailable
+                ? 'No priority zones with mapped buildings or critical facilities overlapping the SAR detections.'
+                : 'Priority zones unavailable without the mapped asset inventory.';
         }
-        if (badge) { badge.textContent = 'COMPLETED'; badge.className = 'metric-status-pill available'; }
-        if (statusBanner) statusBanner.textContent = `✅ Multi-scale impact assessment successfully derived from live OSM Overpass & FEMA Hazus curves.`;
-        if (statusEl) statusEl.textContent = '✅ Live spatial impact analysis complete.';
-        toast(`Multi-Scale Impact Assessment Complete: 5km → 50km footprints evaluated.`, 'ok');
+        for (const zone of data.priority_zones) {
+            const item = document.createElement('div');
+            item.className = 'history-item';
+            item.style.padding = '8px 10px';
+            const title = document.createElement('strong');
+            const area = zone.area_km2 < 0.01 ? `${number(Math.round(zone.area_km2 * 1_000_000))} m²` : `${score(zone.area_km2, 3)} km²`;
+            title.textContent = `Priority ${zone.priority_rank} · ${zone.zone_id} · ${area}`;
+            item.appendChild(title);
+            const detail = document.createElement('div');
+            detail.textContent = `${number(zone.population_at_risk)} estimated residents · ${number(zone.buildings_affected)} buildings · ${number(zone.critical_infrastructure)} critical facilities`;
+            item.appendChild(detail);
+            if (zone.named_facilities?.length) {
+                const facilities = document.createElement('div');
+                facilities.textContent = zone.named_facilities.join(', ');
+                item.appendChild(facilities);
+            }
+            const {lat: zoneLat, lng: zoneLng} = zone.centroid;
+            item.onclick = () => map.flyTo([zoneLat, zoneLng], 14);
+            priList.appendChild(item);
+            L.circleMarker([zoneLat, zoneLng], {radius: 7, color: '#f59e0b'})
+                .addTo(impactMultiscaleLayers).bindPopup(item.cloneNode(true));
+        }
 
+        summaryCard.style.display = 'block';
+        pbar.style.width = '100%';
+        setBadge(osmAvailable ? 'LIMITED COVERAGE' : 'EXPOSURE UNAVAILABLE', 'warning');
+        statusBanner.textContent = osmAvailable
+            ? `SAR impact assessed within ${extent}×${extent} km. The 25 and 50 km rows are outside the scanned footprint.`
+            : 'SAR evidence is available. OpenStreetMap inventory is unavailable, so exposure and loss are unknown.';
+        statusEl.textContent = rTitle;
     } catch (err) {
-        if (statusEl) statusEl.textContent = '❌ Error: ' + err.message;
-        if (statusBanner) statusBanner.textContent = 'Impact assessment failed: ' + err.message;
-        if (badge) { badge.textContent = 'ERROR'; badge.className = 'metric-status-pill error'; }
-        toast('Impact assessment failed: ' + err.message, 'err');
+        summaryCard.style.display = 'none';
+        impactMultiscaleLayers.clearLayers();
+        pbar.style.width = '0%';
+        setBadge('UNAVAILABLE', 'warning');
+        statusBanner.textContent = err.message;
+        statusEl.textContent = 'Impact assessment unavailable.';
+        toast(err.message, 'err');
     } finally {
-        if (loader) loader.classList.remove('show');
-        if (btn) btn.disabled = false;
+        loader.classList.remove('show');
+        btn.disabled = false;
     }
 }
 async function runImpactAssessment(evt) {

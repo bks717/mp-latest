@@ -376,13 +376,13 @@ class ImpactAssessor:
     def _bbox_key(self, bbox: List[float]) -> str:
         return f"{bbox[0]:.4f}_{bbox[1]:.4f}_{bbox[2]:.4f}_{bbox[3]:.4f}"
 
-    def _fetch_live_osm(self, bbox: List[float]) -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame, List[Dict], bool, int, gpd.GeoDataFrame]:
+    def _fetch_live_osm(self, bbox: List[float], *, impact_matrix=False) -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame, List[Dict], bool, int, gpd.GeoDataFrame]:
         """
         Query live OpenStreetMap Overpass for buildings, highways, critical infrastructure, settlements.
         Returns: (buildings_gdf, infra_gdf, places_list, is_real_data, total_features, roads_gdf)
         """
-        key = self._bbox_key(bbox)
-        if key in self.osm_cache:
+        key = ("matrix_" if impact_matrix else "") + self._bbox_key(bbox)
+        if not impact_matrix and key in self.osm_cache:
             elements = self.osm_cache[key]
             b_gdf, i_gdf, places, r_gdf = self._parse_osm_elements(elements)
             return b_gdf, i_gdf, places, True, len(elements), r_gdf
@@ -399,7 +399,8 @@ class ImpactAssessor:
                     with open(cache_file, "r", encoding="utf-8") as f:
                         elements = json.load(f)
                     is_real = True
-                    self.osm_cache[key] = elements
+                    if not impact_matrix:
+                        self.osm_cache[key] = elements
                     logger.info(f"Loaded {len(elements)} OSM elements from disk cache ({cache_age/3600:.1f}h old)")
                 else:
                     logger.info(f"OSM cache for {key} is {cache_age/3600:.1f}h old. Refreshing.")
@@ -410,7 +411,7 @@ class ImpactAssessor:
             min_lon, min_lat, max_lon, max_lat = bbox
             span_lat = abs(max_lat - min_lat)
 
-            if span_lat < 0.20:
+            if impact_matrix or span_lat < 0.20:
                 ql = f"""[out:json][timeout:15];
 (
   way["building"]({min_lat},{min_lon},{max_lat},{max_lon});
@@ -434,15 +435,23 @@ out body geom 400;"""
 );
 out body geom 300;"""
 
+            if impact_matrix:
+                ql = ql.replace("[timeout:15]", "[timeout:25]").replace("out body geom 400;", "out body geom;")
+
             headers = {"User-Agent": "FloodWatch-ImpactEngine/3.0 (Disaster-Response-System; Humanitarian Research)"}
             for server in OVERPASS_SERVERS:
                 try:
                     logger.info(f"Querying live OSM Overpass ({server}) for bbox: {bbox}")
-                    resp = requests.post(server, data={"data": ql}, headers=headers, timeout=10.0)
+                    resp = requests.post(server, data={"data": ql}, headers=headers, timeout=30.0 if impact_matrix else 10.0)
                     if resp.status_code == 200:
-                        elements = resp.json().get("elements", [])
+                        payload = resp.json()
+                        if payload.get("remark") or not isinstance(payload.get("elements"), list):
+                            logger.warning("Incomplete Overpass reply from %s", server)
+                            continue
+                        elements = payload["elements"]
                         is_real = True
-                        self.osm_cache[key] = elements
+                        if not impact_matrix:
+                            self.osm_cache[key] = elements
                         logger.info(f"Successfully fetched {len(elements)} live OSM features from {server}")
                         try:
                             with open(cache_file, "w", encoding="utf-8") as f:
@@ -459,9 +468,9 @@ out body geom 300;"""
             buildings_gdf, infra_gdf, places, roads_gdf = self._parse_osm_elements(elements)
             return buildings_gdf, infra_gdf, places, True, len(elements), roads_gdf
 
-        logger.info("Overpass query returned 0 elements. Initializing verified empty GeoDataFrames.")
+        logger.info("OSM inventory %s", "returned zero matching elements" if is_real else "unavailable")
         empty_gdf = gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
-        return empty_gdf, empty_gdf, [], True, 0, empty_gdf
+        return empty_gdf, empty_gdf, [], is_real, 0, empty_gdf
 
     def _parse_osm_elements(self, elements: List[Dict]) -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame, List[Dict], gpd.GeoDataFrame]:
         """Parse raw Overpass JSON into genuine Shapely geometries from exact vertex coordinates."""
@@ -908,6 +917,7 @@ out body geom 300;"""
         sar_source: Optional[str] = None,
         gdacs_historical: Optional[List[Dict[str, Any]]] = None,
         slope_pct: Optional[float] = None,
+        impact_matrix: bool = False,
     ) -> Dict:
         """
         Main assessment function.
@@ -989,10 +999,14 @@ out body geom 300;"""
                 clipped_flood = flood_union.intersection(bbox_box)
                 if not clipped_flood.is_empty:
                     m2_per_deg2 = (111320.0 * max(0.2, math.cos(math.radians(center_lat)))) * 111320.0
-                    flood_area_km2 = round(float(clipped_flood.area * m2_per_deg2 / 1e6), 3)
+                    flood_area_km2 = float(clipped_flood.area * m2_per_deg2 / 1e6)
+                    if impact_matrix:
+                        flood_union = clipped_flood
                 else:
                     has_active_flood = False
             except Exception as e:
+                if impact_matrix:
+                    raise
                 logger.warning(f"Flood spatial intersection notice: {e}")
                 has_active_flood = False
 
@@ -1073,6 +1087,8 @@ out body geom 300;"""
                         flooded_buildings["flooded_area_m2"] / flooded_buildings["area_m2"]
                     ).clip(0.0, 1.0)
             except Exception as e:
+                if impact_matrix:
+                    raise
                 logger.warning(f"Building overlay error: {e}")
 
         flooded_infra = gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
@@ -1084,9 +1100,12 @@ out body geom 300;"""
                     how="intersection",
                 )
             except Exception as e:
+                if impact_matrix:
+                    raise
                 logger.warning(f"Critical infra overlay error: {e}")
 
         submerged_roads_km = 0.0
+        road_precision = 4 if impact_matrix else 2
         flooded_roads = gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
         if not roads.empty and flood_union is not None:
             try:
@@ -1098,16 +1117,18 @@ out body geom 300;"""
                 if not flooded_roads.empty:
                     try:
                         submerged_roads_km = round(
-                            float(flooded_roads.to_crs("EPSG:6933").geometry.length.sum() / 1000.0), 2
+                            float(flooded_roads.to_crs("EPSG:6933").geometry.length.sum() / 1000.0), road_precision
                         )
                     except Exception:
                         c_lat = center_lat
                         cos_l = max(0.2, math.cos(math.radians(c_lat)))
                         deg_len = flooded_roads.geometry.length.sum()
                         submerged_roads_km = round(
-                            float(deg_len * 111.32 * math.sqrt((1.0 + cos_l**2) / 2.0)), 2
+                            float(deg_len * 111.32 * math.sqrt((1.0 + cos_l**2) / 2.0)), road_precision
                         )
             except Exception as e:
+                if impact_matrix:
+                    raise
                 logger.warning(f"Road network overlay error: {e}")
 
         # ── 6. Population exposure ──
@@ -1169,6 +1190,10 @@ out body geom 300;"""
 
         # ── 8. Vulnerability ──
         depth_m = hazard_result.get("depth_m")
+        if impact_matrix:
+            depth_m = estimated_depth_m
+            hazard_result.update(depth_source="USER_SCENARIO", depth_note="User-selected scenario depth for damage estimates.",
+                                 depth_p10_m=None, depth_p90_m=None)
         vulnerability_result = self._estimate_vulnerability(
             flooded_buildings=flooded_buildings,
             depth_m=depth_m,
@@ -1199,6 +1224,8 @@ out body geom 300;"""
                     cat, CRITICAL_FACILITY_REMEDIATION_COST["other"]
                 )
         road_loss = mc_result.get("road_remediation_usd", 0.0)
+        if impact_matrix:
+            road_loss = round(submerged_roads_km * ROAD_REMEDIATION_COST_PER_KM, 2)
 
         # Use Monte Carlo expected loss as primary, building loss as cross-check
         total_economic_loss_usd = round(
@@ -1227,7 +1254,8 @@ out body geom 300;"""
 
         # ── 12. Priority zones ──
         priority_zones = self._rank_priority_zones(
-            flood_gdf, flooded_buildings, flooded_infra, pop_exposed, places
+            flood_gdf, flooded_buildings, flooded_infra, pop_exposed, places,
+            require_asset_overlap=impact_matrix,
         )
 
         # ── 13. Assemble result ──
@@ -1247,14 +1275,14 @@ out body geom 300;"""
                     flooded_infra["infra_type"].value_counts().to_dict()
                     if not flooded_infra.empty else {}
                 ),
-                "submerged_roads_km": round(submerged_roads_km, 2),
+                "submerged_roads_km": round(submerged_roads_km, road_precision),
                 "estimated_economic_loss_usd": total_economic_loss_usd,
                 "expected_loss_usd": mc_result["expected_loss_usd"],
                 "loss_p10_usd": mc_result["loss_p10_usd"],
                 "loss_p90_usd": mc_result["loss_p90_usd"],
                 "loss_uncertainty_coefficient": mc_result["uncertainty_coefficient"],
                 "loss_breakdown": {
-                    "buildings_usd": building_summary["total_loss_usd"],
+                    "buildings_usd": mc_result["expected_loss_usd"] if impact_matrix else building_summary["total_loss_usd"],
                     "critical_facilities_usd": round(critical_infra_loss, 2),
                     "road_network_usd": round(road_loss, 2),
                 },
@@ -1377,6 +1405,7 @@ out body geom 300;"""
         flooded_infra: gpd.GeoDataFrame,
         total_pop_exposed: int,
         places: List[Dict],
+        require_asset_overlap: bool = False,
     ) -> List[Dict]:
         zones = []
         for idx, row in flood_gdf.iterrows():
@@ -1389,6 +1418,8 @@ out body geom 300;"""
                 flooded_infra[flooded_infra.intersects(geom)]
                 if not flooded_infra.empty else gpd.GeoDataFrame()
             )
+            if require_asset_overlap and zone_buildings.empty and zone_infra.empty:
+                continue
 
             res_bldgs = (
                 zone_buildings[zone_buildings["bldg_type"] == "residential"]
@@ -1434,7 +1465,7 @@ out body geom 300;"""
                 "latitude": lat,
                 "longitude": lng,
                 "coordinates": coords_str,
-                "area_km2": round(float(_get_row_val(row, "area_km2", 0) or 0), 3),
+                "area_km2": round(float(_get_row_val(row, "area_km2", 0) or 0), 6 if require_asset_overlap else 3),
                 "danger_level": danger_level,
                 "evacuation_urgency": urgency,
                 "population_exposed": zone_pop,

@@ -23,7 +23,7 @@ from shapely.ops import unary_union, nearest_points
 import networkx as nx
 from fastapi import FastAPI, HTTPException, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import segmentation_models_pytorch as smp
 import uvicorn
 from pystac_client import Client
@@ -1393,7 +1393,10 @@ async def sar_multiscale(request: MultiScaleSarRequest):
         "lng": lng,
         "features": all_features,
         "timestamp": time.time(),
-        "summary": summary
+        "summary": summary,
+        "bbox": full_bbox,
+        "scene_id": stac_info.get("scene_id"),
+        "acquisition_time": stac_info.get("acquisition_time"),
     }
 
     return {
@@ -1408,111 +1411,56 @@ async def sar_multiscale(request: MultiScaleSarRequest):
 # Endpoint 10: Multi-Scale Spatial Impact Assessment (5km -> 50km)
 # ─────────────────────────────────────────────
 class MultiScaleImpactRequest(BaseModel):
-    lat: float
-    lng: float
-    depth: Optional[float] = None
-    estimated_depth_m: float = 1.0
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+    depth: Optional[float] = Field(default=None, gt=0, le=10)
+    estimated_depth_m: float = Field(default=1.0, gt=0, le=10)
     use_sar: bool = True
-    use_prediction: bool = True
-    sar_features: Optional[List[Dict]] = None
+
 
 @app.post("/impact-multiscale")
 @app.post("/api/impact-multiscale")
 async def impact_multiscale(request: MultiScaleImpactRequest, response: Response = None):
-    lat, lng = round(float(request.lat), 5), round(float(request.lng), 5)
-    depth = float(request.depth if request.depth is not None else request.estimated_depth_m)
-    print(f"📊 Multi-Scale Spatial Impact Assessment for [{lat:.4f}, {lng:.4f}] (depth={depth}m) across 5, 10, 25, 50 km...")
-
+    lat, lng = round(request.lat, 5), round(request.lng, 5)
+    depth = request.depth if request.depth is not None else request.estimated_depth_m
+    coordinates = {"lat": lat, "lng": lng}
     extents = [5, 10, 25, 50]
     stage_labels = ["01 CORE (5×5 km)", "02 CATCHMENT (10×10 km)", "03 SUB-BASIN (25×25 km)", "04 MACRO (50×50 km)"]
 
-    # 1. Resolve authentic flood features (Zero Synthetic Data)
-    flood_features = []
-    flood_source = "UNAVAILABLE"
-    sar_acquisition_time = None
-    sar_res = None
+    # Reuse only an available server-side scan for this target. A valid empty scan is evidence too.
+    radar = _LATEST_SAR_SCAN
+    matching_scan = (
+        radar and round(radar["lat"], 5) == lat and round(radar["lng"], 5) == lng
+        and 0 <= time.time() - radar["timestamp"] <= 900
+        and radar["summary"]["sar_status"] == "AVAILABLE"
+    )
+    reused = bool(request.use_sar and matching_scan)
+    if request.use_sar and not reused:
+        scan = await sar_multiscale(MultiScaleSarRequest(lat=lat, lng=lng))
+        stage = scan["stages"][-1]
+        sensor = stage["satellite_radar_sar"]
+        radar = {
+            "summary": scan["summary"], "features": scan["geojson"]["features"],
+            "bbox": stage["bbox"], "scene_id": sensor["scene_id"],
+            "acquisition_time": sensor["acquisition_time"],
+        }
+    if not request.use_sar or radar["summary"]["sar_status"] != "AVAILABLE":
+        if response is not None:
+            response.status_code = 503
+        return {
+            "status": "unavailable", "coordinates": coordinates,
+            "error": radar["summary"]["sar_message"] if request.use_sar else "SAR evidence is required for the Impact Matrix.",
+            "flood_source": "UNAVAILABLE",
+        }
 
-    # A. Check directly supplied SAR features (from active frontend session)
-    if request.sar_features and len(request.sar_features) > 0:
-        flood_features = request.sar_features
-        flood_source = "ESA_SENTINEL1_SAR_UNET (Active Session Scan)"
-        print(f"✅ Using supplied SAR flood features from session: {len(flood_features)} polygons")
-
-    # B. Check in-memory latest SAR scan if within proximity (< 50km)
-    if not flood_features:
-        try:
-            global _LATEST_SAR_SCAN
-            if '_LATEST_SAR_SCAN' in globals() and _LATEST_SAR_SCAN and _LATEST_SAR_SCAN.get("features"):
-                s_lat = _LATEST_SAR_SCAN.get("lat")
-                s_lng = _LATEST_SAR_SCAN.get("lng")
-                if s_lat is not None and s_lng is not None:
-                    d_deg = math.hypot(lat - s_lat, lng - s_lng)
-                    if d_deg <= 0.50:  # ~55km radius
-                        flood_features = _LATEST_SAR_SCAN["features"]
-                        flood_source = "ESA_SENTINEL1_SAR_UNET (Cached Radar Overpass)"
-                        print(f"✅ Reusing active Sentinel-1 SAR scan ({len(flood_features)} polygons within {d_deg*111:.1f}km)")
-        except Exception as e:
-            logger.info(f"Notice inspecting _LATEST_SAR_SCAN: {e}")
-
-    # C. Check STAC catalog for available Sentinel-1 scene if SAR requested and no features yet
-    if not flood_features and request.use_sar:
-        d_lat = 6.0 / 111.0
-        d_lon = 6.0 / (111.0 * max(0.2, math.cos(math.radians(lat))))
-        core_bbox = [round(lng - d_lon, 5), round(lat - d_lat, 5), round(lng + d_lon, 5), round(lat + d_lat, 5)]
-
-        stac_info = fetch_sentinel1_stac_scene(lat, lng, 10.0)
-        if stac_info.get("status") == "AVAILABLE":
-            try:
-                sar_res = await asyncio.wait_for(
-                    asyncio.to_thread(run_live_sentinel1_inference, core_bbox, stac_info),
-                    timeout=25.0
-                )
-                if sar_res and sar_res.get("features"):
-                    flood_features = sar_res["features"]
-                    flood_source = "ESA_SENTINEL1_SAR_UNET (Live Overpass Inference)"
-                    sar_acquisition_time = sar_res.get("acquisition_time")
-                    print(f"✅ Live Sentinel-1 SAR scan acquired: {len(flood_features)} features")
-            except Exception as e:
-                logger.warning(f"SAR query notice for impact: {e}")
-
-    # D. Fall back to unified prediction hazard zones if available
-    if not flood_features and request.use_prediction:
-        try:
-            unified_res = await asyncio.wait_for(
-                asyncio.to_thread(lambda: asyncio.run(unified_prediction(UnifiedPredictionRequest(
-                    lat=lat, lng=lng, radius_km=6.0, run_sar_inference=False
-                )))),
-                timeout=25.0
-            )
-            if unified_res and unified_res.get("geojson", {}).get("features"):
-                flood_features = [f for f in unified_res["geojson"]["features"]
-                                if f.get("properties", {}).get("type") == "Flood" or
-                                   f.get("properties", {}).get("zone_type") in [
-                                       "Critical Inundation Core", "Active Waterway Basin",
-                                       "Advisory / Peripheral Runoff Zone", "Primary Drainage Runoff Corridor"
-                                   ]]
-                if flood_features:
-                    flood_source = "UNIFIED_PREDICTION_HAZARD"
-                    print(f"✅ Using verified hydrological hazard zones: {len(flood_features)} features")
-        except Exception as e:
-            logger.info(f"Prediction fallback notice for impact: {e}")
-
-    # An empty detection differs from unavailable imagery or prediction inputs.
-    if not flood_features:
-        if not sar_res or sar_res.get("status") != "AVAILABLE":
-            if response is not None:
-                response.status_code = 503
-            return {
-                "status": "unavailable",
-                "error": "No usable inundation observation or prediction is available for impact assessment.",
-                "flood_source": "UNAVAILABLE",
-            }
-        flood_source = "NO_ACTIVE_FLOOD_DETECTED"
-        print("ℹ️ Zero floodwater inundation detected. Evaluating normal ground baseline inventory.")
-
-    flood_gdf = gpd.GeoDataFrame.from_features(flood_features) if flood_features else gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
-    if not flood_gdf.empty and flood_gdf.crs is None:
-        flood_gdf.set_crs("EPSG:4326", inplace=True)
+    flood_source = "ESA_SENTINEL1_SAR_UNET"
+    sar_acquisition_time = radar["acquisition_time"]
+    base_bbox = radar["bbox"]
+    flood_features = radar["features"]
+    flood_gdf = gpd.GeoDataFrame.from_features(flood_features, crs="EPSG:4326") if flood_features else gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
+    osm_task = asyncio.create_task(asyncio.wait_for(
+        asyncio.to_thread(impact_assessor._fetch_live_osm, base_bbox, impact_matrix=True), timeout=68.0
+    ))
 
     # 2. Ingest genuine hydrological and weather telemetry for Hazard (H) factor
     glofas_discharge = None
@@ -1530,7 +1478,7 @@ async def impact_multiscale(request: MultiScaleImpactRequest, response: Response
             )
             if factors and "river_discharge" in factors:
                 rd = factors["river_discharge"]
-                glofas_discharge = rd.get("value") or rd.get("discharge_m3s")
+                glofas_discharge = rd.get("value", rd.get("discharge_m3s"))
                 glofas_provenance = {
                     "source": "Copernicus GloFAS 4.0 Modelled Reanalysis (via Open-Meteo Flood API)",
                     "data_type": "MODELLED_REANALYSIS",
@@ -1557,156 +1505,6 @@ async def impact_multiscale(request: MultiScaleImpactRequest, response: Response
     except Exception as e:
         logger.info(f"Hydrological telemetry query notice: {e}")
 
-    # 3. Query OpenStreetMap live physical assets with persistent caching
-    catchment_geo = get_geodesic_stage_info(lat, lng, 25.0)
-    base_bbox = catchment_geo["bbox"]
-    try:
-        osm_res = await asyncio.wait_for(
-            asyncio.to_thread(impact_assessor._fetch_live_osm, base_bbox),
-            timeout=8.0
-        )
-    except Exception as e:
-        logger.info(f"Impact OSM fetch fallback notice: {e}")
-        osm_res = (gpd.GeoDataFrame(geometry=[], crs="EPSG:4326"), gpd.GeoDataFrame(geometry=[], crs="EPSG:4326"), [], True, 0, gpd.GeoDataFrame(geometry=[], crs="EPSG:4326"))
-
-    all_bldgs_gdf = osm_res[0]
-    all_infra_gdf = osm_res[1]
-    places = osm_res[2]
-    is_real = osm_res[3]
-    total_osm = osm_res[4]
-    all_roads_gdf = osm_res[5] if len(osm_res) > 5 else gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
-
-    stages = []
-    seen_bldg_ids = set()
-    seen_infra_ids = set()
-    seen_road_ids = set()
-
-    cumulative_surveyed_bldgs = 0
-    cumulative_flooded_bldgs = 0
-    cumulative_pop_exposed = 0
-    cumulative_critical_infra = 0
-    cumulative_loss_usd = 0.0
-    cumulative_submerged_roads_km = 0.0
-    all_priority_zones = []
-
-    for idx, km in enumerate(extents):
-        prev_km = extents[idx - 1] if idx > 0 else 0.0
-        stage_geo = get_geodesic_stage_info(lat, lng, km, prev_km)
-        bbox = stage_geo["bbox"]
-        w, s, e, n = bbox
-
-        # Spatially filter features for this stage bbox
-        if not all_bldgs_gdf.empty:
-            b_bounds = all_bldgs_gdf.geometry.bounds
-            bldgs_gdf = all_bldgs_gdf[(b_bounds.maxx >= w) & (b_bounds.minx <= e) &
-                                      (b_bounds.maxy >= s) & (b_bounds.miny <= n)]
-        else:
-            bldgs_gdf = gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
-
-        if not all_infra_gdf.empty:
-            i_bounds = all_infra_gdf.geometry.bounds
-            infra_gdf = all_infra_gdf[(i_bounds.maxx >= w) & (i_bounds.minx <= e) &
-                                      (i_bounds.maxy >= s) & (i_bounds.miny <= n)]
-        else:
-            infra_gdf = gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
-
-        if not all_roads_gdf.empty:
-            r_bounds = all_roads_gdf.geometry.bounds
-            roads_gdf = all_roads_gdf[(r_bounds.maxx >= w) & (r_bounds.minx <= e) &
-                                      (r_bounds.maxy >= s) & (r_bounds.miny <= n)]
-        else:
-            roads_gdf = gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
-
-        # Deduplication across expanding annular rings
-        new_bldgs = bldgs_gdf[~bldgs_gdf["id"].isin(seen_bldg_ids)] if not bldgs_gdf.empty and "id" in bldgs_gdf.columns else bldgs_gdf
-        new_infra = infra_gdf[~infra_gdf["id"].isin(seen_infra_ids)] if not infra_gdf.empty and "id" in infra_gdf.columns else infra_gdf
-        new_roads = roads_gdf[~roads_gdf["id"].isin(seen_road_ids)] if not roads_gdf.empty and "id" in roads_gdf.columns else roads_gdf
-
-        if not new_bldgs.empty and "id" in new_bldgs.columns:
-            seen_bldg_ids.update(new_bldgs["id"].tolist())
-        if not new_infra.empty and "id" in new_infra.columns:
-            seen_infra_ids.update(new_infra["id"].tolist())
-        if not new_roads.empty and "id" in new_roads.columns:
-            seen_road_ids.update(new_roads["id"].tolist())
-
-        ring_surveyed_bldgs = len(new_bldgs) if not new_bldgs.empty else 0
-        ring_flooded_bldgs = 0
-        ring_pop_exposed = 0
-        ring_critical_infra = 0
-        ring_submerged_roads_km = 0.0
-        ring_loss_usd = 0.0
-        priority_zones = []
-
-        # Run scientific assessment for new features in this ring
-        pre_osm = (new_bldgs, new_infra, places, is_real, total_osm, new_roads)
-        res = impact_assessor.assess(
-            flood_gdf, bbox, estimated_depth_m=depth, pre_fetched_osm=pre_osm,
-            glofas_discharge=glofas_discharge,
-            glofas_discharge_provenance=glofas_provenance,
-            rainfall_24h_mm=rainfall_24h_mm,
-            rainfall_provenance=rainfall_provenance,
-            sar_acquisition_time=sar_acquisition_time,
-            sar_source=flood_source,
-            gdacs_historical=gdacs_historical,
-            slope_pct=slope_pct,
-        )
-
-        summary = res.get("summary", {})
-        risk_sec = res.get("scientific_risk_assessment", {})
-        ring_flooded_bldgs = summary.get("total_flooded_buildings", 0)
-        ring_pop_exposed = summary.get("population_exposed", 0)
-        ring_critical_infra = summary.get("critical_infrastructure_affected", 0)
-        ring_submerged_roads_km = summary.get("submerged_roads_km", 0.0)
-        ring_loss_usd = summary.get("estimated_economic_loss_usd", 0.0)
-        priority_zones = res.get("priority_zones", [])
-        all_priority_zones.extend(priority_zones)
-
-        cumulative_surveyed_bldgs += ring_surveyed_bldgs
-        cumulative_flooded_bldgs += ring_flooded_bldgs
-        cumulative_pop_exposed += ring_pop_exposed
-        cumulative_critical_infra += ring_critical_infra
-        cumulative_submerged_roads_km = round(cumulative_submerged_roads_km + ring_submerged_roads_km, 2)
-        cumulative_loss_usd = round(cumulative_loss_usd + ring_loss_usd, 2)
-
-        stages.append({
-            "stage_idx": idx,
-            "extent_km": km,
-            "stage_label": stage_labels[idx],
-            "bbox": bbox,
-            "area_metrics": {
-                "total_analyzed_area_km2": stage_geo["total_analyzed_area_km2"],
-                "previous_analyzed_area_km2": stage_geo["previous_analyzed_area_km2"],
-                "new_analyzed_area_km2": stage_geo["new_analyzed_area_km2"]
-            },
-            "annular_ring_new": {
-                "surveyed_buildings": ring_surveyed_bldgs,
-                "flooded_buildings": ring_flooded_bldgs,
-                "population_exposed": ring_pop_exposed,
-                "critical_infrastructure_count": ring_critical_infra,
-                "submerged_roads_km": ring_submerged_roads_km,
-                "estimated_economic_loss_usd": ring_loss_usd
-            },
-            "cumulative_total": {
-                "surveyed_buildings": cumulative_surveyed_bldgs,
-                "flooded_buildings": cumulative_flooded_bldgs,
-                "population_exposed": cumulative_pop_exposed,
-                "critical_infrastructure_count": cumulative_critical_infra,
-                "submerged_roads_km": cumulative_submerged_roads_km,
-                "estimated_economic_loss_usd": cumulative_loss_usd
-            },
-            "scientific_risk_assessment": risk_sec,
-            "depth_m": depth,
-            "priority_zones": priority_zones[:3],
-            "traceability": {
-                "formula": "Risk = 100 × Hazard × (0.50 × Exposure + 0.50 × Vulnerability); Loss = Σ(Flooded Bldgs × Area × FEMA Damage Ratio × Replacement Cost) + Facilities + Roads",
-                "demographic_basis": "3.8 occupants / residential household (UN-Habitat standard) & WorldPop 100m baseline",
-                "data_source": "OpenStreetMap Live Overpass (buildings, highways, amenities)",
-                "flood_extent_source": flood_source,
-                "status": "VERIFIED_FLOOD_IMPACT" if not flood_gdf.empty else "SAFE_NORMAL_GROUND_BASELINE"
-            }
-        })
-
-    # Macro assessment across all 4 extents combined
     # Fetch GDACS historical flood events near assessment area for context
     gdacs_historical = []
     try:
@@ -1718,7 +1516,10 @@ async def impact_multiscale(request: MultiScaleImpactRequest, response: Response
             "todate": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
             "pagesize": 50
         }
-        gdacs_resp = requests.get(gdacs_url, params=gdacs_params, headers={"User-Agent": "FloodWatch-ImpactEngine/3.0"}, timeout=8.0)
+        gdacs_resp = await asyncio.to_thread(
+            requests.get, gdacs_url, params=gdacs_params,
+            headers={"User-Agent": "FloodWatch-ImpactEngine/3.0"}, timeout=8.0,
+        )
         if gdacs_resp.status_code == 200:
             gdacs_features = gdacs_resp.json().get("features", [])
             for feat in gdacs_features:
@@ -1744,46 +1545,118 @@ async def impact_multiscale(request: MultiScaleImpactRequest, response: Response
     except Exception as e:
         logger.info(f"GDACS historical fetch notice: {e}")
 
-    macro_pre_osm = (all_bldgs_gdf, all_infra_gdf, places, is_real, total_osm, all_roads_gdf)
-    macro_res = impact_assessor.assess(
-        flood_gdf, catchment_geo["bbox"], estimated_depth_m=depth, pre_fetched_osm=macro_pre_osm,
-        glofas_discharge=glofas_discharge,
-        glofas_discharge_provenance=glofas_provenance,
-        rainfall_24h_mm=rainfall_24h_mm,
-        rainfall_provenance=rainfall_provenance,
-        sar_acquisition_time=sar_acquisition_time,
-        sar_source=flood_source,
-        gdacs_historical=gdacs_historical,
-        slope_pct=slope_pct,
-    )
-    combined_risk = macro_res.get("scientific_risk_assessment", {})
+    try:
+        buildings, facilities, places, inventory_available, osm_count, roads = await osm_task
+    except Exception as exc:
+        logger.warning("Impact Matrix OSM inventory unavailable: %s", exc)
+        buildings = facilities = roads = gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
+        places, inventory_available, osm_count = [], False, 0
 
-    return {
-        "status": "success",
-        "coordinates": {"lat": lat, "lng": lng},
-        "depth_m": depth,
-        "combined_summary": {
-            "total_surveyed_buildings": cumulative_surveyed_bldgs,
-            "total_flooded_buildings": cumulative_flooded_bldgs,
-            "total_population_exposed": cumulative_pop_exposed,
-            "total_critical_infrastructure": cumulative_critical_infra,
-            "total_submerged_roads_km": cumulative_submerged_roads_km,
-            "total_economic_loss_usd": cumulative_loss_usd,
-            "loss_breakdown": macro_res.get("summary", {}).get("loss_breakdown", {})
-        },
-        "risk_assessment": combined_risk,
-        "stages": stages,
-        "priority_zones": all_priority_zones[:6],
-        "data_provenance": {
-            "physical_exposure": "OpenStreetMap Live Overpass (building outlines, highways, critical facilities)",
-            "demographics_source": "UN-Habitat Household Density (3.8 occ/hh) & WorldPop High-Resolution 100m Raster",
-            "damage_model": "FEMA Hazus-MH Eq 5.2 Standard Depth-Damage Vulnerability Functions",
-            "economic_costs": "FEMA Standard Public Assistance & AASHTO Road Remediation Schedule",
-            "flood_observations": flood_source,
-            "spatial_deduplication": "Unique OSM element ID tracking across expanding annular rings",
-            "authenticity": "100% Genuine Geospatial Data (Zero Fabricated Polygons or Scores)"
+    stages = []
+    previous = None
+    for index, km in enumerate(extents):
+        stage_geo = get_geodesic_stage_info(lat, lng, km, extents[index - 1] if index else 0)
+        bbox = stage_geo["bbox"]
+        covered = box(*base_bbox).covers(box(*bbox))
+        stage = {
+            "stage_idx": index, "extent_km": km, "stage_label": stage_labels[index], "bbox": bbox,
+            "area_metrics": {key: value for key, value in stage_geo.items() if key.endswith("_area_km2")},
+            "coverage_status": "ASSESSED" if covered and inventory_available else "OSM_UNAVAILABLE" if covered else "OUTSIDE_SAR_COVERAGE",
+            "depth_m": depth, "priority_zones": [],
         }
+        stages.append(stage)
+        if not covered:
+            continue
+
+        footprint = box(*bbox)
+        clipped = gpd.clip(flood_gdf, footprint, keep_geom_type=True).reset_index(drop=True)
+        if not clipped.empty:
+            clipped["area_km2"] = clipped.to_crs("EPSG:6933").geometry.area / 1_000_000
+            clipped = clipped.loc[clipped["area_km2"] > 0].reset_index(drop=True)
+        stage_assets = tuple(gdf[gdf.intersects(footprint)] for gdf in (buildings, facilities, roads))
+        outcome = await asyncio.to_thread(
+            impact_assessor.assess, clipped, bbox, estimated_depth_m=depth,
+            pre_fetched_osm=(*stage_assets[:2], places, inventory_available, osm_count, stage_assets[2]),
+            glofas_discharge=(glofas_provenance or {}).get("flow_anomaly_ratio"),
+            glofas_discharge_provenance=glofas_provenance,
+            rainfall_24h_mm=rainfall_24h_mm, rainfall_provenance=rainfall_provenance,
+            sar_acquisition_time=sar_acquisition_time, sar_source=flood_source,
+            gdacs_historical=gdacs_historical, slope_pct=slope_pct, impact_matrix=True,
+        )
+        metrics = outcome["summary"]
+        risk = outcome["scientific_risk_assessment"]
+        totals = {
+            "surveyed_buildings": len(stage_assets[0]),
+            "flooded_buildings": metrics["total_flooded_buildings"],
+            "population_exposed": metrics["population_exposed"],
+            "critical_infrastructure_count": metrics["critical_infrastructure_affected"],
+            "submerged_roads_km": metrics["submerged_roads_km"],
+            "estimated_economic_loss_usd": metrics["estimated_economic_loss_usd"],
+        }
+        if not inventory_available:
+            totals = dict.fromkeys(totals)
+            risk = {"hazard": risk["hazard"], "impact_risk": {"risk_score": None, "risk_category": "Exposure unavailable"}}
+            impact_status = "EXPOSURE_UNAVAILABLE"
+        elif clipped.empty:
+            impact_status = "NO_INUNDATION_DETECTED"
+            risk["impact_risk"]["risk_category"] = "No inundation detected in SAR"
+            risk["hazard"]["hazard_level"] = "No SAR detection"
+            risk["exposure"]["exposure_level"] = "No detected overlap"
+        elif not any(totals[key] for key in ("flooded_buildings", "critical_infrastructure_count", "submerged_roads_km")):
+            impact_status = "NO_MAPPED_ASSET_OVERLAP"
+            risk["impact_risk"]["risk_category"] = "Potential inundation · No mapped assets overlap"
+        else:
+            impact_status = "MAPPED_ASSETS_EXPOSED"
+            if risk["impact_risk"]["risk_score"] == 0:
+                risk["impact_risk"]["risk_category"] = "Mapped assets exposed"
+        stage.update(
+            impact_status=impact_status, cumulative_total=totals,
+            inundation_area_km2=round(float(clipped["area_km2"].sum()), 6) if not clipped.empty else 0.0,
+            scientific_risk_assessment=risk, priority_zones=outcome["priority_zones"][:6],
+            annular_ring_new={
+                key: round(value - (previous[key] if previous else 0), 4 if key == "submerged_roads_km" else 2)
+                if value is not None else None
+                for key, value in totals.items()
+            },
+        )
+        previous = totals
+        report_stage, report_outcome = stage, outcome
+
+    totals = report_stage["cumulative_total"]
+    report_provenance = report_outcome["data_provenance"]
+    report_provenance["flood_observations"] = flood_source
+    report_provenance["limitations"].append(
+        "Assessment is limited to the 10 × 10 km SAR footprint. OpenStreetMap coverage varies. Exposure and losses are estimates."
+    )
+    if not inventory_available:
+        report_provenance["limitations"].append("OpenStreetMap inventory unavailable. Exposure and loss could not be estimated.")
+    return {
+        "status": "partial",
+        "coordinates": coordinates,
+        "depth_m": depth,
+        "sar_evidence": {
+            "scene_id": radar["scene_id"], "acquisition_time": sar_acquisition_time,
+            "bbox": base_bbox, "reused_scan": reused,
+        },
+        "coverage": {"assessment_extent_km": report_stage["extent_km"], "osm_available": inventory_available},
+        "impact_status": report_stage["impact_status"],
+        "combined_summary": {
+            "total_surveyed_buildings": totals["surveyed_buildings"],
+            "total_flooded_buildings": totals["flooded_buildings"],
+            "total_population_exposed": totals["population_exposed"],
+            "total_critical_infrastructure": totals["critical_infrastructure_count"],
+            "total_submerged_roads_km": totals["submerged_roads_km"],
+            "total_economic_loss_usd": totals["estimated_economic_loss_usd"],
+            "total_inundation_area_km2": report_stage["inundation_area_km2"],
+            "loss_breakdown": report_outcome["summary"].get("loss_breakdown") if inventory_available else None,
+        },
+        "risk_assessment": report_stage["scientific_risk_assessment"],
+        "stages": stages,
+        "priority_zones": report_stage["priority_zones"],
+        "data_provenance": report_provenance,
+        "gdacs_historical_events": report_outcome["gdacs_historical_events"],
     }
+
 
 # ─────────────────────────────────────────────
 # Endpoint 11: Multi-Scale Operational Action Plan Escalation (5km -> 50km)
@@ -1876,8 +1749,10 @@ async def run_progressive_stage(request: ProgressiveStageRequest, response: Resp
     stage_action = action_res["tiers"][idx] if action_res and "tiers" in action_res else {}
     
     unavailable = [
-        name for name, result in (("impact", impact_res), ("action", action_res))
-        if result.get("status") == "unavailable"
+        name for name, missing in (
+            ("impact", stage_impact.get("coverage_status") != "ASSESSED"),
+            ("action", action_res.get("status") == "unavailable"),
+        ) if missing
     ]
     if stage_sar["satellite_radar_sar"]["status"] == "UNAVAILABLE":
         unavailable.insert(0, "sar")

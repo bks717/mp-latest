@@ -970,27 +970,29 @@ app.post('/api/sar/multiscale', async (req, res) => {
 
 app.post('/api/impact/multiscale', async (req, res) => {
     try {
-        const { lat, lng, depth, estimated_depth_m, sar_features } = req.body;
-        if (lat == null || lng == null) {
-            return res.status(400).json({ error: 'lat and lng coordinates are required.' });
+        const { lat, lng, depth, estimated_depth_m } = req.body;
+        const latitude = parseFloat(lat);
+        const longitude = parseFloat(lng);
+        const depthVal = parseFloat(depth ?? estimated_depth_m ?? 1.0);
+        if (!Number.isFinite(latitude) || Math.abs(latitude) > 90 || !Number.isFinite(longitude) || Math.abs(longitude) > 180) {
+            return res.status(400).json({ error: 'Valid latitude and longitude are required.' });
         }
-        const depthVal = parseFloat(depth || estimated_depth_m || 1.0);
-        const sarCount = Array.isArray(sar_features) ? sar_features.length : 0;
-        console.log(`📊 Multi-Scale Impact assessment request for [${lat}, ${lng}] (depth=${depthVal}m, SAR_features=${sarCount})...`);
+        if (!Number.isFinite(depthVal) || depthVal <= 0 || depthVal > 10) {
+            return res.status(400).json({ error: 'Scenario depth must be greater than 0 and at most 10 metres.' });
+        }
 
         const aiResponse = await axios.post(
             AI_API_URL + '/api/impact-multiscale',
             {
-                lat: parseFloat(lat),
-                lng: parseFloat(lng),
-                depth: depthVal,
-                sar_features: Array.isArray(sar_features) ? sar_features : null
+                lat: latitude,
+                lng: longitude,
+                depth: depthVal
             },
             { timeout: 600_000, validateStatus: status => status === 200 || status === 503 }
         );
 
         // Persist authentic assessment snapshot into isolated MongoDB collection
-        if (aiResponse.data && aiResponse.data.status === 'success') {
+        if (['success', 'partial'].includes(aiResponse.data?.status)) {
             try {
                 await predictionStore.saveImpactAssessment({
                     coordinates: { lat: parseFloat(lat), lng: parseFloat(lng) },
@@ -1000,10 +1002,14 @@ app.post('/api/impact/multiscale', async (req, res) => {
                     stages: (aiResponse.data.stages || []).map(s => ({
                         extent_km: s.extent_km,
                         stage_label: s.stage_label,
+                        coverage_status: s.coverage_status,
                         cumulative_total: s.cumulative_total,
                         scientific_risk_assessment: s.scientific_risk_assessment
                     })),
                     priority_zones_count: aiResponse.data.priority_zones?.length || 0,
+                    coverage: aiResponse.data.coverage,
+                    sar_evidence: aiResponse.data.sar_evidence,
+                    impact_status: aiResponse.data.impact_status,
                     data_provenance: aiResponse.data.data_provenance
                 });
             } catch (saveErr) {
