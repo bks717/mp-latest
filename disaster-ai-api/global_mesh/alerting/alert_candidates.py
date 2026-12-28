@@ -38,6 +38,7 @@ TIER_IMMINENT = 0.70   # P(flood) >= 0.70 -> IMMINENT
 
 # Trust threshold: a model is "trusted" only if trained and validated
 TRUSTED_MODEL_AUC_MIN = 0.65  # minimum AUC to consider model trustworthy
+ONSET_FORECAST = "validated_flood_onset_forecast"
 
 
 @dataclass
@@ -127,6 +128,41 @@ def _tier_from_probability(prob: Optional[float]) -> str:
     if prob >= TIER_WATCH:
         return "WATCH"
     return "NORMAL"
+
+
+def _candidate_signal(record: Dict[str, Any]):
+    """Keep review priorities separate from verified forecast probabilities."""
+    raw = record.get("flood_occurrence_probability")
+    probability = None
+    if (record.get("probability_source") == ONSET_FORECAST
+            and isinstance(raw, (float, int)) and not isinstance(raw, bool)
+            and math.isfinite(raw) and 0 <= raw <= 1):
+        probability = float(raw)
+    tier = _tier_from_probability(probability)
+    peak = float(record.get("peak_risk_score") or record.get("flood_risk_score") or 0)
+    if tier != "NORMAL":
+        return probability, peak, tier, "onset_probability"
+    tier = "WARNING" if peak >= 50 else "WATCH" if peak >= 25 else "NORMAL"
+    return probability, peak, tier, "physical_risk_index"
+
+
+def _trusted_candidate(record: Dict[str, Any], probability: Optional[float], model_trusted: bool) -> bool:
+    freshness = record.get("freshness") or {}
+    uncertainty = record.get("epistemic_std")
+    return (
+        model_trusted and _tier_from_probability(probability) in ("WARNING", "IMMINENT")
+        and record.get("model_status") == "trained" and record.get("data_available") is True
+        and record.get("missing_factors") == []
+        and isinstance(uncertainty, (float, int)) and 0 <= uncertainty <= 0.25
+        and all(
+            freshness.get(source, {}).get("is_valid_for_operations") is True
+            for source in ("ecmwf_observation", "ecmwf_forecast", "glofas_discharge", "glofas_forecast")
+        )
+        and all(
+            freshness[source].get("timestamp_basis") == "provider_issue_time"
+            for source in ("ecmwf_forecast", "glofas_forecast")
+        )
+    )
 
 
 def build_alert_candidates(
@@ -234,36 +270,16 @@ def build_alert_candidates(
             if geojson_lon is None:
                 geojson_lon = fb_lon
 
-        # 2. Probability and tier
-        prob = props.get("flood_occurrence_probability")
-        if prob is not None:
-            prob = float(prob)
-        tier = _tier_from_probability(prob)
-
-        peak_score = float(props.get("peak_risk_score", 0) or props.get("flood_risk_score", 0) or 0)
-
-        # Fall back to peak_risk_score when model probability is unavailable or NORMAL with high risk score
+        prob, peak_score, tier, tier_source = _candidate_signal(props)
         if tier == "NORMAL":
-            if peak_score >= 50:
-                tier = "WARNING"
-                prob = round(peak_score / 100.0, 3)
-            elif peak_score >= 25:
-                tier = "WATCH"
-                prob = round(peak_score / 100.0, 3)
-            else:
-                continue
-        elif prob is None or prob == 0:
-            if peak_score >= 25:
-                prob = round(peak_score / 100.0, 3)
-
-        # Trust flag: only trust model output if trained+validated
-        trust_flag = bool(model_trusted and tier in ("WARNING", "IMMINENT"))
+            continue
+        trust_flag = _trusted_candidate(props, prob, model_trusted)
 
         horizon = int(props.get("peak_time_hours", 24) or 24)
-        cand_id_input = f"{cell_id}:{horizon}:{now_utc[:10]}"
+        issue_ts = prediction_result.get("timestamp") or now_utc
+        cand_id_input = f"{cell_id}:{horizon}:{issue_ts}"
         candidate_id = f"ac_{hashlib.sha256(cand_id_input.encode()).hexdigest()[:12]}"
 
-        issue_ts = prediction_result.get("timestamp", now_utc)
         target_valid_ts = _compute_target_valid_time(issue_ts, horizon)
 
         candidate = {
@@ -281,8 +297,11 @@ def build_alert_candidates(
             "timestamp_utc": issue_ts,
             "created_at": issue_ts,
             "predicted_flood_probability": prob,
-            "probability_ci": props.get("confidence_interval"),
-            "epistemic_std": props.get("epistemic_std"),
+            "probability_source": ONSET_FORECAST if prob is not None else None,
+            "risk_tier_source": tier_source,
+            "gru_susceptibility_score": props.get("gru_susceptibility_score"),
+            "probability_ci": props.get("confidence_interval") if prob is not None else None,
+            "epistemic_std": props.get("epistemic_std") if prob is not None else None,
             "risk_tier": tier,
             "trust_flag": trust_flag,
             "model_status": props.get("model_status", "untrained"),
@@ -290,6 +309,7 @@ def build_alert_candidates(
             "data_available": bool(props.get("data_available", False)),
             "missing_factors": list(props.get("missing_factors", []) or []),
             "data_provenance": props.get("data_provenance", {}),
+            "freshness": props.get("freshness", {}),
             "primary_driver": props.get("primary_driver"),
             "flood_typology": props.get("flood_typology", {}),
             "severity": props.get("severity") or ("CRITICAL" if peak_score >= 75 else "HIGH" if peak_score >= 50 else "MODERATE" if peak_score >= 25 else "LOW"),
@@ -335,28 +355,13 @@ def build_candidates_from_region_records(
             if lon is None:
                 lon = fb_lon
 
-        prob = r.get("flood_occurrence_probability")
-        if prob is not None:
-            prob = float(prob)
-        tier = _tier_from_probability(prob)
-
-        peak_score = float(r.get("peak_risk_score", 0) or r.get("flood_risk_score", 0) or 0)
+        prob, peak_score, tier, tier_source = _candidate_signal(r)
         if tier == "NORMAL":
-            if peak_score >= 50:
-                tier = "WARNING"
-                prob = round(peak_score / 100.0, 3)
-            elif peak_score >= 25:
-                tier = "WATCH"
-                prob = round(peak_score / 100.0, 3)
-            else:
-                continue
-        elif prob is None or prob == 0:
-            if peak_score >= 25:
-                prob = round(peak_score / 100.0, 3)
+            continue
+        trust_flag = _trusted_candidate(r, prob, model_trusted)
 
-        trust_flag = bool(model_trusted and tier in ("WARNING", "IMMINENT"))
         horizon = int(r.get("peak_time_hours", 24) or 24)
-        cand_id_input = f"{cell_id}:{horizon}:{now_utc[:10]}"
+        cand_id_input = f"{cell_id}:{horizon}:{now_utc}"
         candidate_id = f"ac_{hashlib.sha256(cand_id_input.encode()).hexdigest()[:12]}"
         target_valid_ts = _compute_target_valid_time(now_utc, horizon)
 
@@ -376,8 +381,11 @@ def build_candidates_from_region_records(
                 "timestamp_utc": now_utc,
                 "created_at": now_utc,
                 "predicted_flood_probability": prob,
-                "probability_ci": r.get("confidence_interval"),
-                "epistemic_std": r.get("epistemic_std"),
+                "probability_source": ONSET_FORECAST if prob is not None else None,
+                "risk_tier_source": tier_source,
+                "gru_susceptibility_score": r.get("gru_susceptibility_score"),
+                "probability_ci": r.get("confidence_interval") if prob is not None else None,
+                "epistemic_std": r.get("epistemic_std") if prob is not None else None,
                 "risk_tier": tier,
                 "trust_flag": trust_flag,
                 "model_status": r.get("model_status", "untrained"),
@@ -385,6 +393,7 @@ def build_candidates_from_region_records(
                 "data_available": bool(r.get("data_available", False)),
                 "missing_factors": list(r.get("missing_factors", []) or []),
                 "data_provenance": r.get("data_provenance", {}),
+                "freshness": r.get("freshness", {}),
                 "primary_driver": r.get("primary_driver"),
                 "flood_typology": r.get("flood_typology", {}),
                 "severity": r.get("severity") or ("CRITICAL" if peak_score >= 75 else "HIGH" if peak_score >= 50 else "MODERATE" if peak_score >= 25 else "LOW"),

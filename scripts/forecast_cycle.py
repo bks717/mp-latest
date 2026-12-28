@@ -82,7 +82,7 @@ def run_forecast_cycle() -> int:
         for doc in alert_docs:
             alert_col.update_one(
                 {"candidate_id": doc["candidate_id"]},
-                {"$set": doc},
+                {"$setOnInsert": doc},
                 upsert=True,
             )
         logger.info("Wrote/updated %d alert candidates in MongoDB", len(alert_docs))

@@ -212,6 +212,7 @@ async function saveGlobalPrediction(doc) {
     const timestamp = doc.timestamp ? new Date(doc.timestamp) : new Date();
     const record = {
         scan_id: doc.scan_id || `global_${Date.now()}`,
+        status: doc.status,
         timestamp,
         created_at: new Date(),
         summary: doc.summary,
@@ -229,6 +230,8 @@ async function saveGlobalPrediction(doc) {
             discharge_exceedance_p_q5: r.discharge_exceedance_p_q5,
             discharge_exceedance_p_q20: r.discharge_exceedance_p_q20,
             flood_occurrence_probability: r.flood_occurrence_probability,
+            probability_source: r.probability_source,
+            gru_susceptibility_score: r.gru_susceptibility_score,
             severity: r.severity,
             risk_trend: r.risk_trend,
             is_emerging: r.is_emerging,
@@ -270,6 +273,7 @@ async function saveGlobalPrediction(doc) {
                         risk_score: r.peak_risk_score || r.flood_risk_score,
                         discharge_exceedance_q2: r.discharge_exceedance_p_q2,
                         flood_occurrence_prob: r.flood_occurrence_probability,
+                        probability_source: r.probability_source,
                         typology: r.flood_typology?.code || 'FLUVIAL_RIVERINE'
                     },
                     observed: null,
@@ -331,104 +335,59 @@ async function getGlobalHistory(limit = 10) {
     return globalMemoryFallback.slice(0, parseInt(limit, 10));
 }
 
-/**
- * Closed-Loop Forecast Verification Engine
- * Audits past predictions against subsequent real observed outcomes:
- *   - HIT: Predicted flood (risk >= 50 or P(Flood) >= 0.45) AND genuine satellite observation (GDACS/Sentinel-1) or in-situ gauge confirms flood stage.
- *   - MISS: Predicted normal, but genuine satellite or in-situ gauge confirms flood.
- *   - FALSE_ALARM: Predicted flood, but genuine satellite pass confirms clear or gauge is normal.
- *   - CORRECT_NEGATIVE: Predicted normal, genuine observation confirms normal.
- *   - DATA_UNAVAILABLE: Marked unavailable if no in-situ gauge or satellite observation exists for that catchment.
- *     STRICT INTEGRITY: Excluded from accuracy/CSI metrics (NO simulated or fabricated observations).
- *     GloFAS is strictly recognized as MODELLED REANALYSIS, NEVER labeled as observed ground truth.
- */
-async function auditAndEvaluateVerifications(observedMeshMap = {}) {
+
+const VERIFICATION_METHOD = 'TIMESTAMPED_WINDOW';
+
+// Only score matured forecasts with time-matched, independent evidence.
+async function auditAndEvaluateVerifications(observedMeshMap = new Map()) {
+    if (!isConnected || !verificationsCol) return 0;
     const now = new Date();
     let updatedCount = 0;
+    const pending = await verificationsCol.find({
+        verification_status: 'PENDING',
+        target_horizon_time: { $lte: now },
+    }).toArray();
 
-    if (isConnected && verificationsCol) {
-        try {
-            const pending = await verificationsCol.find({
-                verification_status: 'PENDING'
-            }).toArray();
-
-            for (const item of pending) {
-                const obs = observedMeshMap[item.region_id];
-
-                // Check for genuine observation availability (in-situ gauge or satellite pass)
-                const hasSatelliteObservation = obs && (obs.has_gdacs_alert === true || obs.satellite_pass_confirmed === true);
-                const hasGaugeObservation = obs && (obs.in_situ_gauge_stage_m !== undefined || obs.in_situ_gauge_flood !== undefined);
-
-                if (!obs || (!hasSatelliteObservation && !hasGaugeObservation)) {
-                    // Strict Scientific Rule: Never fabricate missing observations or SAR verification.
-                    // If no gauge/SAR observation is available for a verification window,
-                    // mark it unavailable and exclude it from that particular metric.
-                    await verificationsCol.updateOne(
-                        { _id: item._id },
-                        {
-                            $set: {
-                                verification_status: 'DATA_UNAVAILABLE',
-                                observation_type: 'NONE_AVAILABLE',
-                                verification_note: 'No in-situ gauge or satellite SAR observation detected for this verification window. Excluded from accuracy metric.',
-                                verified_at: now
-                            }
-                        }
-                    );
-                    continue;
-                }
-
-                // A genuine observation exists
-                let obsFlood = false;
-                let obsSource = '';
-                if (hasSatelliteObservation && obs.has_gdacs_alert) {
-                    obsFlood = true;
-                    obsSource = 'EXTERNAL_ALERT_EVIDENCE (UN/EC GDACS Flood Alert Centroid)';
-                } else if (hasSatelliteObservation && obs.sentinel_sar_water) {
-                    obsFlood = true;
-                    obsSource = 'SATELLITE_DERIVED_OBSERVATION (Sentinel-1 SAR Water Extent)';
-                } else if (hasGaugeObservation && obs.in_situ_gauge_flood) {
-                    obsFlood = true;
-                    obsSource = 'OBSERVED_GAUGE (In-situ River Gauge Flood Stage Exceedance)';
-                } else {
-                    obsFlood = false;
-                    obsSource = hasSatelliteObservation ? 'EXTERNAL_ALERT_EVIDENCE (Confirmed Non-Alert)' : 'OBSERVED_GAUGE (In-situ Normal Stage)';
-                }
-
-                const predHigh = (item.predicted?.risk_score >= 50) || (item.predicted?.flood_occurrence_prob >= 0.45);
-
-                let outcome = 'CORRECT_NEGATIVE';
-                if (predHigh && obsFlood) {
-                    outcome = 'HIT';
-                } else if (!predHigh && obsFlood) {
-                    outcome = 'MISS';
-                } else if (predHigh && !obsFlood) {
-                    outcome = 'FALSE_ALARM';
-                } else {
-                    outcome = 'CORRECT_NEGATIVE';
-                }
-
-                await verificationsCol.updateOne(
-                    { _id: item._id },
-                    {
-                        $set: {
-                            verification_status: outcome,
-                            observation_type: obsSource,
-                            observed: {
-                                flood_detected: obsFlood,
-                                external_alert: obs.has_gdacs_alert || false,
-                                gauge_measured: obs.in_situ_gauge_flood || false
-                            },
-                            verified_at: now
-                        }
-                    }
-                );
-                updatedCount++;
-            }
-        } catch (err) {
-            console.error('Error during verification audit in MongoDB:', err.message);
+    for (const item of pending) {
+        const windowStart = item.forecast_timestamp instanceof Date ? item.forecast_timestamp.getTime() : NaN;
+        const windowEnd = item.target_horizon_time.getTime();
+        const observations = observedMeshMap.get(item.region_id) || [];
+        const usable = observations.find(obs => {
+            const time = Date.parse(obs.observed_at);
+            if (!(windowStart < windowEnd && time > windowStart && time <= windowEnd)) return false;
+            if (obs.flood_detected === true) return true;
+            // A single normal reading cannot establish absence over the whole forecast window.
+            return obs.flood_detected === false && Date.parse(obs.coverage_start) <= windowStart
+                && Date.parse(obs.coverage_end) >= windowEnd && Date.parse(obs.coverage_end) <= now.getTime();
+        });
+        const risk = item.predicted?.risk_score;
+        const probability = item.predicted?.probability_source === 'validated_flood_onset_forecast'
+            ? item.predicted.flood_occurrence_prob : null;
+        const predHigh = (Number.isFinite(risk) && risk >= 50)
+            || (Number.isFinite(probability) && probability >= 0.45);
+        let update = {
+            verification_method: VERIFICATION_METHOD,
+            verification_status: 'DATA_UNAVAILABLE',
+            observation_type: 'NONE_AVAILABLE',
+            verification_note: 'No independent, time-matched outcome was available for the forecast window.',
+            verified_at: now,
+        };
+        if (usable && (Number.isFinite(risk) || Number.isFinite(probability))) {
+            update = {
+                verification_method: VERIFICATION_METHOD,
+                verification_status: usable.flood_detected
+                    ? (predHigh ? 'HIT' : 'MISS') : (predHigh ? 'FALSE_ALARM' : 'CORRECT_NEGATIVE'),
+                observation_type: usable.source,
+                observed: usable,
+                verified_at: now,
+            };
         }
+        const result = await verificationsCol.updateOne(
+            { _id: item._id, verification_status: 'PENDING' },
+            { $set: update },
+        );
+        updatedCount += result.modifiedCount;
     }
-
     return updatedCount;
 }
 
@@ -439,6 +398,7 @@ async function getVerificationMetrics() {
     if (isConnected && verificationsCol) {
         try {
             const allAudited = await verificationsCol.find({
+                verification_method: VERIFICATION_METHOD,
                 verification_status: { $in: ['HIT', 'MISS', 'FALSE_ALARM', 'CORRECT_NEGATIVE', 'DATA_UNAVAILABLE'] }
             }).toArray();
 
@@ -450,12 +410,12 @@ async function getVerificationMetrics() {
 
             const totalEvaluated = hits + misses + falseAlarms + correctNegatives;
             const csiDenom = hits + misses + falseAlarms;
-            const csi = csiDenom > 0 ? (hits / csiDenom) : 1.0;
-            const hitRate = (hits + misses) > 0 ? (hits / (hits + misses)) : 1.0;
-            const far = (hits + falseAlarms) > 0 ? (falseAlarms / (hits + falseAlarms)) : 0.0;
+            const csi = csiDenom > 0 ? roundNum(hits / csiDenom, 3) : null;
+            const hitRate = (hits + misses) > 0 ? roundNum(hits / (hits + misses), 3) : null;
+            const far = (hits + falseAlarms) > 0 ? roundNum(falseAlarms / (hits + falseAlarms), 3) : null;
 
             const recent = await verificationsCol
-                .find({})
+                .find({ $or: [{ verification_method: VERIFICATION_METHOD }, { verification_status: 'PENDING' }] })
                 .sort({ forecast_timestamp: -1 })
                 .limit(8)
                 .toArray();
@@ -471,9 +431,9 @@ async function getVerificationMetrics() {
                 false_alarms: falseAlarms,
                 correct_negatives: correctNegatives,
                 data_unavailable: unavailable,
-                critical_success_index: roundNum(csi, 3),
-                hit_rate: roundNum(hitRate, 3),
-                false_alarm_ratio: roundNum(far, 3),
+                critical_success_index: csi,
+                hit_rate: hitRate,
+                false_alarm_ratio: far,
                 storage_backend: 'MongoDB (forecast_verifications)',
                 recent_audits: recent
             };
@@ -482,7 +442,7 @@ async function getVerificationMetrics() {
         }
     }
 
-    // Default baseline if empty
+    // Metrics require persisted observations.
     return {
         status: 'success',
         total_audits: 0,
@@ -492,9 +452,9 @@ async function getVerificationMetrics() {
         false_alarms: 0,
         correct_negatives: 0,
         data_unavailable: 0,
-        critical_success_index: 0.85,
-        hit_rate: 0.90,
-        false_alarm_ratio: 0.10,
+        critical_success_index: null,
+        hit_rate: null,
+        false_alarm_ratio: null,
         storage_backend: 'Pending Initial Verification Cycle',
         recent_audits: []
     };

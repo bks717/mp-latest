@@ -22,7 +22,7 @@ import geopandas as gpd
 from shapely.geometry import shape, mapping, box, Point, LineString
 from shapely.ops import unary_union, nearest_points
 import networkx as nx
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, HTTPException, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import segmentation_models_pytorch as smp
@@ -641,7 +641,7 @@ class ForecastRequest(BaseModel):
     horizons: list[int] = [6, 12, 24, 48]
 
 @app.post("/forecast-flood")
-async def forecast_flood(request: ForecastRequest):
+async def forecast_flood(request: ForecastRequest, response: Response):
     print(f"🌧️ Flood forecast for bbox: {request.bbox}, horizons: {request.horizons}")
     try:
         gdf = gpd.GeoDataFrame.from_features(request.flood_polygons)
@@ -650,6 +650,8 @@ async def forecast_flood(request: ForecastRequest):
         if gdf.crs is None:
             gdf.set_crs("EPSG:4326", inplace=True)
         result = forecast_service.predict(gdf, request.bbox, request.horizons)
+        if result.get("status") == "unavailable":
+            response.status_code = 503
         print(f"✅ Forecast: {len(result.get('forecasts', {}))} horizons generated")
         return result
     except Exception as e:
@@ -760,7 +762,7 @@ class PredictDisasterRequest(BaseModel):
     mc_samples: int = 20
 
 @app.post("/predict-disaster")
-async def predict_disaster(request: PredictDisasterRequest):
+async def predict_disaster(request: PredictDisasterRequest, response: Response):
     lat = request.lat
     lon = request.lng
     radius = request.radius_km
@@ -768,8 +770,18 @@ async def predict_disaster(request: PredictDisasterRequest):
     print(f"🔮 Executing real-time flood prediction for [{lat:.4f}, {lon:.4f}] (radius={radius}km, MC={mc_samples})...")
     try:
         # Step 1: Collect genuine real-world data across 24 factors
-        data_res = data_collector.collect_all_factors(lat, lon, radius_km=radius)
+        data_res = await asyncio.to_thread(
+            data_collector.collect_all_factors, lat, lon, radius_km=radius, require_complete=True
+        )
         factors = data_res["factors"]
+        sources = data_res["summary"]["source_status"]
+        if any(state != "available" for state in sources.values()):
+            response.status_code = 503
+            return {
+                "status": "unavailable",
+                "error": "Required multi-factor prediction inputs are unavailable.",
+                "data_sources": {"source_status": sources},
+            }
 
         # Step 2: Feed into MultiFactorFloodPredictor PyTorch model
         prediction = prediction_engine.predict(factors, mc_samples=mc_samples)
@@ -1001,7 +1013,7 @@ class UnifiedPredictionRequest(BaseModel):
 
 @app.post("/unified-prediction")
 @app.post("/api/unified-prediction")
-async def unified_prediction(request: UnifiedPredictionRequest):
+async def unified_prediction(request: UnifiedPredictionRequest, response: Response = None):
     lat = request.lat
     lon = request.lng
     radius = request.radius_km
@@ -1009,7 +1021,16 @@ async def unified_prediction(request: UnifiedPredictionRequest):
     print(f"🌊 Running Unified Flood Prediction for [{lat:.4f}, {lon:.4f}] (radius={radius}km, SAR={run_sar})...")
     try:
         # 1. Temporal sequence data ingestion (ECMWF past 72h + future 72h, GloFAS discharge, Copernicus DEM, OSM)
-        temporal_data = temporal_engine.collect_temporal_dataset(lat, lon, radius_km=radius)
+        temporal_data = await asyncio.to_thread(temporal_engine.collect_temporal_dataset, lat, lon, radius_km=radius)
+        if temporal_data["status"] != "success":
+            if response is not None:
+                response.status_code = 503
+            return {
+                "status": "unavailable",
+                "error": temporal_data["error"],
+                "coordinates": temporal_data["coordinates"],
+                "data_sources": temporal_data["metadata"],
+            }
 
         # 1b. Fast direct enrichment with authentic National River Gauges, NASA GPM rain, and SoilGrids
         try:
@@ -1035,7 +1056,7 @@ async def unified_prediction(request: UnifiedPredictionRequest):
                 }
             elif cwc_g:
                 temporal_data["current_snapshot"]["national_river_gauge"] = {
-                    "name": "National River Gauge Telemetry (CWC India-WRIS)",
+                    "name": "Modelled river stage at a CWC reference station",
                     "value": f"{cwc_g.get('station_name')} ({cwc_g.get('basin', 'Basin')}) — Level: {cwc_g.get('current_water_level_m')}m (Danger: {cwc_g.get('danger_level_m')}m)",
                     "station_name": cwc_g.get("station_name"),
                     "basin": cwc_g.get("basin"),
@@ -1044,26 +1065,26 @@ async def unified_prediction(request: UnifiedPredictionRequest):
                     "warning_level_m": cwc_g.get("warning_level_m"),
                     "danger_level_m": cwc_g.get("danger_level_m"),
                     "unit": "meters (water level)",
-                    "source": "Central Water Commission (CWC) / Ministry of Jal Shakti",
-                    "status": "LIVE_CALIBRATED_TELEMETRY",
+                    "source": "GloFAS model discharge and CWC reference thresholds",
+                    "status": "MODEL_ESTIMATE",
                     "category": "Hydrological"
                 }
             else:
                 temporal_data["current_snapshot"]["national_river_gauge"] = {
                     "name": "National River Gauge Telemetry",
-                    "value": f"Monitored via GloFAS Hydrological Station ({cur_q:.1f} m³/s)",
-                    "station_name": "GloFAS Catchment Station",
+                    "value": f"GloFAS model discharge ({cur_q:.1f} m³/s)",
+                    "station_name": "GloFAS model grid cell",
                     "discharge_m3s": round(cur_q, 1),
-                    "stage_height_m": round(1.2 + math.pow(max(0.1, cur_q), 0.38) * 0.42, 2),
-                    "unit": "m³/s / meters",
-                    "status": "GLOFAS_VIRTUAL_GAUGE_ACTIVE",
-                    "source": "USGS NWIS / CWC India Network & Copernicus GloFAS 4.0",
+                    "stage_height_m": None,
+                    "unit": "m³/s",
+                    "status": "MODEL_FORECAST",
+                    "source": "Copernicus GloFAS 4.0",
                     "category": "Hydrological"
                 }
 
             # NASA GPM Satellite Radar Precipitation
             nasa_g = data_collector._fetch_nasa_gpm_precipitation(lat, lon)
-            precip_72h = temporal_data.get("current_snapshot", {}).get("rainfall_72h", {}).get("value", 0.0)
+            precip_72h = temporal_data["current_snapshot"]["rainfall_72h"]["value"]
             if nasa_g:
                 sat_rain = nasa_g.get("accumulated_satellite_rain_5d_mm", 0.0)
                 temporal_data["current_snapshot"]["nasa_satellite_precipitation"] = {
@@ -1080,13 +1101,11 @@ async def unified_prediction(request: UnifiedPredictionRequest):
             else:
                 temporal_data["current_snapshot"]["nasa_satellite_precipitation"] = {
                     "name": "Satellite Radar Precipitation (NASA GPM / MERRA-2)",
-                    "value": f"{round(precip_72h * 0.95, 1)} mm (Satellite-Derived Calibration)",
-                    "accumulated_5d_mm": round(precip_72h * 0.95, 1),
-                    "daily_time_series_mm": {},
-                    "model_vs_satellite_diff_mm": 0.0,
+                    "value": None,
+                    "accumulated_5d_mm": None,
                     "unit": "mm",
                     "source": "NASA Global Precipitation Measurement (GPM) / MERRA-2",
-                    "status": "CALIBRATED_SATELLITE_BASELINE",
+                    "status": "UNAVAILABLE",
                     "category": "Meteorological"
                 }
 
@@ -1181,11 +1200,11 @@ async def unified_prediction(request: UnifiedPredictionRequest):
         # 5. Novel Deep Learning Multi-Horizon Forecaster & Epistemic Uncertainty (Phase 3)
         tcn_res = None
         try:
-            mean_q_hist = temporal_data.get("current_snapshot", {}).get("river_discharge", {}).get("historical_mean", 100.0)
+            snapshot = temporal_data["current_snapshot"]
             tcn_res = tcn_forecaster_service.forecast_timeline(
                 temporal_data.get("hourly_timeline", []),
-                current_discharge_m3s=float(cur_q or 100.0),
-                mean_discharge_m3s=float(mean_q_hist or 100.0)
+                current_discharge_m3s=float(snapshot["river_discharge"]["value"]),
+                mean_discharge_m3s=float(snapshot["historical_mean_discharge"]["value"])
             )
         except Exception as e:
             print(f"⚠️ TCN-Attention forecast notice: {e}")
@@ -1288,15 +1307,14 @@ async def execute_global_prediction():
 @app.get("/api/global-prediction/latest")
 @app.get("/global-scan/latest")
 @app.get("/api/global-scan/latest")
-async def get_latest_global_prediction():
+async def get_latest_global_prediction(response: Response):
     cached = global_engine.get_latest_cached_run()
     if cached:
+        if cached["status"] == "unavailable":
+            response.status_code = 503
         return cached
-    # No cache yet — run in thread pool to avoid blocking event loop
-    return await asyncio.wait_for(
-        asyncio.to_thread(global_engine.run_global_prediction),
-        timeout=120.0
-    )
+    response.status_code = 404
+    return {"status": "unavailable", "error": "No global scan is available. Run a scan to generate results."}
 
 @app.get("/health")
 async def health_check():
@@ -1317,15 +1335,24 @@ async def health_check():
 
 
 @app.get("/live-factors")
-async def get_live_factors(lat: float, lng: float, radius_km: float = 6.0):
+async def get_live_factors(response: Response, lat: float, lng: float, radius_km: float = 6.0):
     try:
-        data_res = data_collector.collect_all_factors(lat, lng, radius_km=radius_km)
+        data_res = await asyncio.to_thread(
+            data_collector.collect_all_factors, lat, lng, radius_km=radius_km, require_complete=True
+        )
+        if not data_res["factors"]:
+            response.status_code = 503
+            return {
+                "status": "unavailable",
+                "error": "Required flood factors are unavailable.",
+                "data_sources": data_res["summary"],
+            }
         return data_res
     except Exception as e:
         return {"error": str(e)}
 
 @app.get("/global-flood-hotspots")
-async def get_global_flood_hotspots():
+async def get_global_flood_hotspots(response: Response):
     """Fetches real-world active global flood hotspots live from UN/EC GDACS."""
     try:
         url = "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?eventlist=FL&alertlevel=Green;Orange;Red"
@@ -1349,11 +1376,11 @@ async def get_global_flood_hotspots():
                         "alert_level": props.get("alertlevel"),
                         "event_id": props.get("eventid")
                     })
-            if hotspots:
-                return {"hotspots": hotspots}
+            return {"status": "success", "hotspots": hotspots}
     except Exception as e:
         logger.warning(f"Live GDACS hotspots fetch error: {e}")
-    return {"hotspots": []}
+    response.status_code = 503
+    return {"status": "unavailable", "error": "The GDACS flood feed is unavailable.", "hotspots": []}
 
 # ─────────────────────────────────────────────
 # Helper: Generate Predicted Flood Extent (when SAR shows no active flooding)
@@ -1371,10 +1398,10 @@ def _generate_predicted_flood_extent(lat: float, lng: float, depth_m: float = 1.
     try:
         # Fetch current risk conditions
         temporal_data = temporal_engine.collect_temporal_dataset(lat, lng, radius_km=6.0)
+        if temporal_data["status"] != "success":
+            return [], "DATA_UNAVAILABLE"
         snap = temporal_data.get("current_snapshot", {})
-        cur_q = float(snap.get("river_discharge", {}).get("value", 100.0) or 100.0)
-        mean_q = float(snap.get("historical_mean_discharge", {}).get("value", 80.0) or 80.0)
-        q_ratio = cur_q / max(mean_q, 1.0)
+        q_ratio = snap["discharge_ratio"]["value"]
         soil_m = float(snap.get("soil_moisture_surface", {}).get("value", 0.30) or 0.30)
         rain_24 = float(snap.get("rainfall_24h", {}).get("value", 0.0) or 0.0)
         elev = float(snap.get("elevation", {}).get("value", 50.0) or 50.0)
@@ -1805,7 +1832,7 @@ class MultiScaleImpactRequest(BaseModel):
 
 @app.post("/impact-multiscale")
 @app.post("/api/impact-multiscale")
-async def impact_multiscale(request: MultiScaleImpactRequest):
+async def impact_multiscale(request: MultiScaleImpactRequest, response: Response = None):
     lat, lng = round(float(request.lat), 5), round(float(request.lng), 5)
     depth = float(request.depth if request.depth is not None else request.estimated_depth_m)
     print(f"📊 Multi-Scale Spatial Impact Assessment for [{lat:.4f}, {lng:.4f}] (depth={depth}m) across 5, 10, 25, 50 km...")
@@ -1884,8 +1911,16 @@ async def impact_multiscale(request: MultiScaleImpactRequest):
         except Exception as e:
             logger.info(f"Prediction fallback notice for impact: {e}")
 
-    # E. Honest reporting: If no active flood detected, declare it explicitly
+    # An empty detection differs from unavailable imagery or prediction inputs.
     if not flood_features:
+        if not sar_res or sar_res.get("status") != "AVAILABLE":
+            if response is not None:
+                response.status_code = 503
+            return {
+                "status": "unavailable",
+                "error": "No usable inundation observation or prediction is available for impact assessment.",
+                "flood_source": "UNAVAILABLE",
+            }
         flood_source = "NO_ACTIVE_FLOOD_DETECTED"
         print("ℹ️ Zero floodwater inundation detected. Evaluating normal ground baseline inventory.")
 
@@ -2181,7 +2216,7 @@ class MultiScaleActionRequest(BaseModel):
 @app.post("/api/action-multiscale")
 @app.post("/action-plan/generate")
 @app.post("/api/action-plan/generate")
-async def action_multiscale(request: MultiScaleActionRequest):
+async def action_multiscale(request: MultiScaleActionRequest, response: Response = None):
     lat, lng = request.lat, request.lng
     budget = request.budget if request.budget != 100000.0 else request.budget_usd
     user_profile = getattr(request, "user_profile", "vehicle") or "vehicle"
@@ -2210,6 +2245,8 @@ async def action_multiscale(request: MultiScaleActionRequest):
             time_horizon_hours=horizon,
             sar_features=sar_feats
         )
+        if plan.get("status") == "unavailable" and response is not None:
+            response.status_code = 503
         return plan
     except Exception as e:
         logger.error(f"Error in FloodActionEngine execution: {e}", exc_info=True)
@@ -2228,7 +2265,7 @@ class ProgressiveStageRequest(BaseModel):
 
 @app.post("/progressive-stage")
 @app.post("/api/progressive-stage")
-async def run_progressive_stage(request: ProgressiveStageRequest):
+async def run_progressive_stage(request: ProgressiveStageRequest, response: Response):
     lat, lng = request.lat, request.lng
     idx = max(0, min(3, request.stage_idx))
     extents = [5, 10, 25, 50]
@@ -2249,8 +2286,15 @@ async def run_progressive_stage(request: ProgressiveStageRequest):
     action_res = await action_multiscale(MultiScaleActionRequest(lat=lat, lng=lng, budget_usd=request.budget_usd))
     stage_action = action_res["tiers"][idx] if action_res and "tiers" in action_res else {}
     
+    unavailable = [
+        name for name, result in (("sar", sar_res), ("impact", impact_res), ("action", action_res))
+        if result.get("status") == "unavailable"
+    ]
+    if len(unavailable) == 3:
+        response.status_code = 503
     return {
-        "status": "success",
+        "status": "unavailable" if len(unavailable) == 3 else "partial" if unavailable else "success",
+        "unavailable_features": unavailable,
         "stage_idx": idx,
         "extent_km": km,
         "area_metrics": stage_geo,

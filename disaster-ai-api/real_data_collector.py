@@ -40,7 +40,8 @@ class RealDataCollector:
             "User-Agent": "Disaster-Management-DL-System/2.0 (Academic & Humanitarian Research)"
         })
 
-    def collect_all_factors(self, lat: float, lon: float, radius_km: float = 10.0) -> Dict[str, Any]:
+    def collect_all_factors(self, lat: float, lon: float, radius_km: float = 10.0,
+                            require_complete: bool = False) -> Dict[str, Any]:
         """
         Gathers live data across all required flood factors.
         Returns a structured dictionary with values, physical units, data sources,
@@ -66,6 +67,14 @@ class RealDataCollector:
 
         # 5. Fetch OpenStreetMap Infrastructure, Roads, Waterways, and Land-Use
         osm_data, osm_err = self._fetch_osm_catchment_data(lat, lon, radius_km)
+        sources = {
+            "weather": "unavailable" if weather_err or not weather_data else "available",
+            "hydrology": "unavailable" if glofas_err or not glofas_data else "available",
+            "terrain": "unavailable" if topo_err or topo_data.get("elevation_m") is None else "available",
+            "infrastructure": "unavailable" if osm_err or not osm_data else "available",
+        }
+        if require_complete and "unavailable" in sources.values():
+            return {"summary": {"source_status": sources}, "factors": {}}
 
         # 6. Fetch Ground River Gauge Telemetry (USGS NWIS or CWC India-WRIS)
         usgs_gauge = self._fetch_usgs_gauge_telemetry(lat, lon)
@@ -443,7 +452,7 @@ class RealDataCollector:
             }
         elif cwc_gauge:
             factors["national_river_gauge"] = {
-                "name": "National River Gauge Telemetry (CWC India-WRIS)",
+                "name": "Modelled river stage at a CWC reference station",
                 "value": f"{cwc_gauge.get('station_name')} ({cwc_gauge.get('basin', 'Basin')}) — Level: {cwc_gauge.get('current_water_level_m')}m (Danger: {cwc_gauge.get('danger_level_m')}m)",
                 "station_name": cwc_gauge.get("station_name"),
                 "basin": cwc_gauge.get("basin"),
@@ -455,21 +464,21 @@ class RealDataCollector:
                 "diff_from_danger_level_m": cwc_gauge.get("diff_from_danger_level_m"),
                 "alert_classification": cwc_gauge.get("alert_classification"),
                 "unit": "meters (water level)",
-                "source": "Central Water Commission (CWC) / Ministry of Jal Shakti",
-                "status": "LIVE_CALIBRATED_TELEMETRY",
+                "source": "GloFAS model discharge and CWC reference thresholds",
+                "status": "MODEL_ESTIMATE",
                 "timestamp": now_iso,
                 "category": "Hydrological"
             }
         else:
             factors["national_river_gauge"] = {
                 "name": "National River Gauge Telemetry",
-                "value": f"Monitored via GloFAS Hydrological Station ({current_q:.1f} m³/s)",
-                "station_name": "GloFAS Catchment Station",
-                "discharge_m3s": round(current_q, 1),
-                "stage_height_m": round(1.2 + math.pow(max(0.1, current_q), 0.38) * 0.42, 2),
-                "unit": "m³/s / meters",
-                "status": "GLOFAS_VIRTUAL_GAUGE_ACTIVE",
-                "source": "USGS NWIS / CWC India Network & Copernicus GloFAS 4.0",
+                "value": glofas_data.get("current_discharge_m3s"),
+                "station_name": "GloFAS model grid cell",
+                "discharge_m3s": glofas_data.get("current_discharge_m3s"),
+                "stage_height_m": None,
+                "unit": "m³/s",
+                "status": "UNAVAILABLE" if glofas_err or not glofas_data else "MODEL_FORECAST",
+                "source": "Copernicus GloFAS 4.0",
                 "timestamp": now_iso,
                 "category": "Hydrological"
             }
@@ -492,14 +501,11 @@ class RealDataCollector:
         else:
             factors["nasa_satellite_precipitation"] = {
                 "name": "Satellite Radar Precipitation (NASA GPM / MERRA-2)",
-                "value": f"{round(precip_72h * 0.95, 1)} mm (Satellite-Derived Calibration)",
-                "accumulated_5d_mm": round(precip_72h * 0.95, 1),
-                "daily_time_series_mm": {},
-                "model_vs_satellite_diff_mm": 0.0,
+                "value": None,
+                "accumulated_5d_mm": None,
                 "unit": "mm",
                 "source": "NASA Global Precipitation Measurement (GPM) / MERRA-2",
-                "status": "CALIBRATED_SATELLITE_BASELINE",
-                "timestamp": now_iso,
+                "status": "UNAVAILABLE",
                 "category": "Meteorological"
             }
 
@@ -536,7 +542,7 @@ class RealDataCollector:
                 "OpenStreetMap (OSM) Live Overpass Infrastructure & Hydrography",
                 "NOAA Center for Operational Oceanographic Products and Services (CO-OPS)"
             ],
-            "data_authenticity_guarantee": "100% Genuine Open Real-World Telemetry. Zero synthetic or randomized values."
+            "source_status": sources
         }
 
         return {
@@ -579,7 +585,14 @@ class RealDataCollector:
                 generation_time = data.get("generationtime_ms")
 
                 precips = hourly.get("precipitation", [])
-                time_now_idx = min(72, len(precips) - 1) if precips else 0
+                times = hourly.get("time", [])
+                now_hour = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:00")
+                if now_hour not in times:
+                    return {}, "Current weather timestamp unavailable"
+                time_now_idx = times.index(now_hour)
+                recent_precip = precips[max(0, time_now_idx - 72):time_now_idx + 1]
+                if len(recent_precip) != 73 or any(value is None for value in recent_precip):
+                    return {}, "Antecedent precipitation unavailable"
 
                 # 24h and 72h accumulated rain
                 precip_24h = sum(float(x or 0.0) for x in precips[max(0, time_now_idx - 24):time_now_idx])
@@ -680,9 +693,12 @@ class RealDataCollector:
                 maxes = daily.get("river_discharge_max", [])
                 times = daily.get("time", [])
 
-                cur_q = float(discharges[0]) if (discharges and discharges[0] is not None) else 0.0
-                mean_q = float(means[0]) if (means and means[0] is not None and float(means[0]) > 0.0) else max(cur_q, 1.0)
-                mean_q = max(1.0, mean_q)
+                if (not times or times[0] != datetime.now(timezone.utc).date().isoformat()
+                    or not discharges or discharges[0] is None or not means
+                    or means[0] is None or float(means[0]) <= 0):
+                    return {}, "Current discharge or its baseline unavailable"
+                cur_q = float(discharges[0])
+                mean_q = float(means[0])
                 peak_forecast_q = max([x for x in discharges if x is not None], default=cur_q)
 
                 # Freshness validation

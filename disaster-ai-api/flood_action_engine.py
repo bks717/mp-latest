@@ -73,11 +73,13 @@ class FloodActionEngine:
         Gathers live temporal hydrology, river telemetry, and delineates genuine flood zones.
         """
         temporal_data = self.temporal_engine.collect_temporal_dataset(lat, lng, radius_km=radius_km)
+        if temporal_data["status"] != "success":
+            return temporal_data
         snap = temporal_data.get("current_snapshot", {})
         flow_ratio = float(snap.get("discharge_ratio", {}).get("value", 1.0))
         slope = float(snap.get("slope", {}).get("value", 1.2))
         elev = float(snap.get("elevation", {}).get("value", 35.0))
-        rain_72h = float(snap.get("rainfall_accum_72h", {}).get("value", 15.0))
+        rain_72h = float(snap["rainfall_72h"]["value"])
 
         # Delineate target bounding box (at least 15km to find robust shelters)
         search_radius = max(radius_km, 12.0)
@@ -672,6 +674,12 @@ class FloodActionEngine:
 
         # 1. Fetch live temporal hydrology and real OSM elements
         assessment = self._fetch_latest_assessment(lat, lng, radius_km=radius_km, sar_features=sar_features)
+        if assessment.get("status") == "unavailable":
+            return {
+                "status": "unavailable",
+                "error": assessment["error"],
+                "data_sources": assessment["metadata"],
+            }
         flow_ratio = assessment["flow_ratio"]
         elev = assessment["elevation"]
 

@@ -64,6 +64,33 @@ class TemporalDataEngine:
         # 4. Fetch OSM Infrastructure & Hydrology
         osm_res, osm_err = self._fetch_osm_features(lat, lon, radius_km)
 
+        sources = {
+            "weather": "unavailable" if weather_err or not weather_res else "available",
+            "hydrology": "unavailable" if glofas_err or not glofas_res else "available",
+            "terrain": "unavailable" if topo_err or not topo_res else "available",
+            "infrastructure": "unavailable" if osm_err or not osm_res else "available",
+        }
+        metadata = {
+            "weather_source": "ECMWF Integrated Forecasting System (IFS 9km)",
+            "hydrology_source": "European Commission Copernicus GloFAS 4.0",
+            "dem_source": "Copernicus 30m Global Digital Elevation Model",
+            "infrastructure_source": "OpenStreetMap Overpass",
+            "source_status": sources,
+        }
+        missing = [source for source, state in sources.items() if state != "available"]
+        if missing:
+            return {
+                "status": "unavailable",
+                "error": "Flood prediction inputs unavailable: " + ", ".join(missing),
+                "coordinates": {"lat": lat, "lon": lon},
+                "timestamp": now_iso,
+                "metadata": metadata,
+                "current_snapshot": {},
+                "forecast_horizons": [],
+                "hourly_timeline": [],
+                "glofas_series": [],
+            }
+
         # 5. Build structured forecast horizons (T+0, T+6, T+12, T+24, T+48, T+72)
         horizons_data = self._build_forecast_horizons(weather_res, glofas_res, topo_res)
 
@@ -82,13 +109,7 @@ class TemporalDataEngine:
             "glofas_series": glofas_res.get("forecast_series", []),
             "terrain": topo_res,
             "infrastructure": osm_res,
-            "metadata": {
-                "weather_source": "ECMWF Integrated Forecasting System (IFS 9km)",
-                "hydrology_source": "European Commission Copernicus GloFAS 4.0",
-                "dem_source": "Copernicus 30m Global Digital Elevation Model",
-                "infrastructure_source": "OpenStreetMap Live Overpass Query",
-                "authenticity": "100% Genuine Open Hydrological & Meteorological Telemetry"
-            }
+            "metadata": metadata,
         }
 
     def _fetch_ecmwf_hourly(self, lat: float, lon: float) -> Tuple[Dict[str, Any], Optional[str]]:
@@ -98,7 +119,7 @@ class TemporalDataEngine:
             f"hourly=precipitation,rain,temperature_2m,relative_humidity_2m,wind_speed_10m,surface_pressure,cape,"
             f"soil_moisture_0_to_1cm,soil_moisture_1_to_3cm,soil_moisture_3_to_9cm,soil_moisture_9_to_27cm,soil_moisture_27_to_81cm&"
             f"current=temperature_2m,relative_humidity_2m,wind_speed_10m,surface_pressure,precipitation&"
-            f"past_days=3&forecast_days=3"
+            f"past_days=3&forecast_days=4"
         )
         try:
             resp = self.session.get(url, timeout=self.timeout)
@@ -122,27 +143,22 @@ class TemporalDataEngine:
 
                 # Find index of current hour (typically index 72 in past_days=3 + forecast_days=3)
                 now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:00")
-                cur_idx = 72
-                if times:
-                    for i, t in enumerate(times):
-                        if t >= now_utc:
-                            cur_idx = i
-                            break
-                    cur_idx = min(cur_idx, len(times) - 1)
+                if now_utc not in times:
+                    return {}, "Current weather timestamp unavailable"
+                cur_idx = times.index(now_utc)
+                series = (precips, temps, humidities, pressures, winds, capes, sm_0_1, sm_1_3, sm_3_9, sm_9_27)
+                if cur_idx < 72 or len(times) <= cur_idx + 72 or any(
+                    len(values) < len(times) or any(
+                        not isinstance(value, (int, float)) or not math.isfinite(value)
+                        for value in values[:len(times)]
+                    )
+                    for values in series
+                ):
+                    return {}, "Incomplete hourly weather data"
 
                 timeline = []
                 for i in range(len(times)):
-                    p = float(precips[i] or 0.0) if i < len(precips) else 0.0
-                    temp = float(temps[i] or 25.0) if i < len(temps) else 25.0
-                    rh = float(humidities[i] or 70.0) if i < len(humidities) else 70.0
-                    press = float(pressures[i] or 1013.0) if i < len(pressures) else 1013.0
-                    w = float(winds[i] or 10.0) if i < len(winds) else 10.0
-                    c_val = float(capes[i] or 0.0) if i < len(capes) else 0.0
-
-                    s0 = float(sm_0_1[i] or 0.28) if i < len(sm_0_1) else 0.28
-                    s1 = float(sm_1_3[i] or 0.28) if i < len(sm_1_3) else 0.28
-                    s3 = float(sm_3_9[i] or 0.29) if i < len(sm_3_9) else 0.29
-                    s9 = float(sm_9_27[i] or 0.30) if i < len(sm_9_27) else 0.30
+                    p, temp, rh, press, w, c_val, s0, s1, s3, s9 = (float(values[i]) for values in series)
 
                     surf_sm = round((s0 + s1) / 2.0, 4)
                     root_sm = round((s3 + s9) / 2.0, 4)
@@ -202,9 +218,14 @@ class TemporalDataEngine:
                 maxes = daily.get("river_discharge_max", [])
                 mins = daily.get("river_discharge_min", [])
 
-                cur_q = float(discharges[0]) if (discharges and discharges[0] is not None) else 0.0
-                mean_q = float(means[0]) if (means and means[0] is not None and float(means[0]) > 0.0) else max(cur_q, 1.0)
-                mean_q = max(1.0, mean_q)
+                today = datetime.now(timezone.utc).date().isoformat()
+                if (len(times) < 4 or times[0] != today or len(discharges) < 4 or
+                    any(not isinstance(q, (int, float)) or not math.isfinite(q) or q < 0 for q in discharges[:4]) or
+                    not means or not isinstance(means[0], (int, float)) or not math.isfinite(means[0]) or means[0] <= 0):
+                    return {}, "Current discharge, baseline, or 72-hour discharge forecast unavailable"
+
+                cur_q = float(discharges[0])
+                mean_q = float(means[0])
                 peak_forecast_q = max([x for x in discharges if x is not None], default=cur_q)
 
                 # Freshness validation
@@ -229,22 +250,22 @@ class TemporalDataEngine:
 
                 series = []
                 for i in range(len(times)):
-                    q_val = discharges[i] if i < len(discharges) and discharges[i] is not None else cur_q
-                    m_val = means[i] if i < len(means) and means[i] is not None else mean_q
-                    mx_val = maxes[i] if i < len(maxes) and maxes[i] is not None else q_val
-                    mn_val = mins[i] if i < len(mins) and mins[i] is not None else q_val
+                    q_val = discharges[i] if i < len(discharges) else None
+                    m_val = means[i] if i < len(means) else None
+                    mx_val = maxes[i] if i < len(maxes) else None
+                    mn_val = mins[i] if i < len(mins) else None
                     series.append({
                         "date": times[i],
                         "day_offset": i,
-                        "discharge_m3s": round(float(q_val), 1),
-                        "mean_m3s": round(float(m_val), 1),
-                        "max_m3s": round(float(mx_val), 1),
-                        "min_m3s": round(float(mn_val), 1)
+                        "discharge_m3s": float(q_val) if q_val is not None else None,
+                        "mean_m3s": round(float(m_val), 1) if m_val is not None else None,
+                        "max_m3s": round(float(mx_val), 1) if mx_val is not None else None,
+                        "min_m3s": round(float(mn_val), 1) if mn_val is not None else None,
                     })
 
                 return {
-                    "current_discharge_m3s": round(float(cur_q), 1),
-                    "historical_mean_m3s": round(float(mean_q), 1),
+                    "current_discharge_m3s": cur_q,
+                    "historical_mean_m3s": mean_q,
                     "peak_forecast_m3s": round(float(peak_forecast_q), 1),
                     "recurrence_2yr_m3s": round(float(mean_q * 1.45), 1),
                     "recurrence_5yr_m3s": round(float(mean_q * 1.85), 1),
@@ -416,7 +437,7 @@ class TemporalDataEngine:
                 "soil_moisture_surface": min(0.50, round(point.get("soil_moisture_surface", 0.30) + (cum_rain * 0.0015), 3)),
                 "soil_moisture_root": point.get("soil_moisture_root", 0.32),
                 "river_discharge_m3s": round(q_at_h, 1),
-                "river_discharge_ratio": round(q_at_h / max(glofas_mean_q, 1.0), 2),
+                "river_discharge_ratio": round(q_at_h / glofas_mean_q, 2),
                 "cape_j_kg": round(float(point.get("cape_j_kg", 0.0)), 1),
                 "convective_instability": "Severe Thunderstorm Potential" if float(point.get("cape_j_kg", 0.0)) > 1500 else ("Moderate Instability" if float(point.get("cape_j_kg", 0.0)) > 500 else "Stable")
             })
@@ -436,7 +457,7 @@ class TemporalDataEngine:
         recurrence_5yr = glofas.get("recurrence_5yr_m3s", mean_q * 1.85)
         recurrence_20yr = glofas.get("recurrence_20yr_m3s", mean_q * 2.40)
 
-        elevation = topo.get("elevation_m", 80.0) or 80.0
+        elevation = topo["elevation_m"]
         slope = topo.get("slope_pct", 1.2) or 1.2
         twi = topo.get("topographic_wetness_index", 9.0) or 9.0
 
@@ -503,7 +524,8 @@ class TemporalDataEngine:
                 "name": "River Discharge / Streamflow",
                 "value": current_q,
                 "unit": "m³/s",
-                "source": "Copernicus GloFAS River Gauging",
+                "source": "Copernicus GloFAS model forecast",
+                "status": "MODEL_FORECAST",
                 "category": "Hydrological"
             },
             "historical_mean_discharge": {
@@ -515,16 +537,17 @@ class TemporalDataEngine:
             },
             "discharge_ratio": {
                 "name": "Discharge Anomaly Ratio (Current / Seasonal Mean)",
-                "value": round(current_q / max(mean_q, 1.0), 2),
+                "value": round(current_q / mean_q, 2),
                 "unit": "ratio",
                 "source": "Copernicus GloFAS",
                 "category": "Hydrological"
             },
             "river_water_level": {
-                "name": "River Gauge Stage Height",
+                "name": "Estimated river stage",
                 "value": round(1.2 + math.pow(max(0.1, current_q), 0.38) * 0.42, 2),
                 "unit": "meters",
                 "source": "Manning-Strickler Hydraulic Inversion",
+                "status": "MODEL_ESTIMATE",
                 "category": "Hydrological"
             },
             "dam_reservoir_storage": {

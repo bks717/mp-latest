@@ -119,7 +119,7 @@ app.post('/api/unified-prediction', async (req, res) => {
                 radius_km: parseFloat(radius_km || 6.0),
                 run_sar_inference: !!run_sar_inference
             },
-            { timeout: 300_000 }
+            { timeout: 300_000, validateStatus: status => status === 200 || status === 503 }
         );
 
         const data = aiResponse.data;
@@ -146,7 +146,7 @@ app.post('/api/unified-prediction', async (req, res) => {
             console.log(`💾 Persisted prediction to MongoDB (ID: ${savedDoc._id}, Risk: ${data.prediction?.risk_score}/100 [${data.prediction?.severity}])`);
         }
 
-        res.json(data);
+        res.status(aiResponse.status).json(data);
     } catch (error) {
         console.error('🚨 Error in unified prediction proxy:', error.message);
         res.status(500).json({ error: 'Failed to generate unified prediction: ' + error.message });
@@ -225,7 +225,7 @@ app.post('/api/global-prediction', async (req, res) => {
             }
         }
 
-        res.json(data);
+        res.status(data.status === 'unavailable' ? 503 : 200).json(data);
     } catch (error) {
         console.error('🚨 Error in global prediction proxy:', error.message);
         res.status(500).json({ error: 'Failed to execute global prediction: ' + error.message });
@@ -236,7 +236,7 @@ app.post('/api/global-prediction', async (req, res) => {
 app.post('/api/global-scan', (req, res) => res.redirect(307, '/api/global-prediction'));
 
 // GET /api/global-prediction/latest
-// Returns the most recent global scan from MongoDB (or triggers a scan if none exist)
+// Returns the most recent saved global scan.
 app.get('/api/global-prediction/latest', async (req, res) => {
     try {
         const latest = await predictionStore.getLatestGlobalPrediction().catch(err => {
@@ -244,27 +244,19 @@ app.get('/api/global-prediction/latest', async (req, res) => {
             return null;
         });
         if (latest) {
+            if (!latest.summary?.total_regions_evaluated) {
+                return res.status(503).json({ status: 'unavailable', error: 'The latest scan has no usable results.' });
+            }
+            latest.status ??= latest.summary.grid_cells_unavailable > 0 ? 'partial' : 'success';
             return res.json(latest);
         }
 
-        // If no cached run exists in DB, trigger through AI engine
-        console.log('🌍 No cached global prediction found in DB, requesting initial scan from AI Engine...');
         const aiResponse = await axios.get(
             AI_API_URL + '/global-prediction/latest',
-            { timeout: 120_000 }
+            { timeout: 10_000, validateStatus: status => [200, 404, 503].includes(status) }
         );
 
-        const data = aiResponse.data;
-        if (data.status === 'success') {
-            try {
-                const savedDoc = await predictionStore.saveGlobalPrediction(data);
-                if (savedDoc?._id) data._id = savedDoc._id;
-            } catch (dbErr) {
-                console.warn('⚠️ MongoDB save notice:', dbErr.message);
-            }
-        }
-
-        res.json(data);
+        res.status(aiResponse.status).json(aiResponse.data);
     } catch (error) {
         console.error('🚨 Error fetching latest global prediction:', error.message);
         res.status(500).json({ error: 'Failed to retrieve latest global prediction: ' + error.message });
@@ -287,8 +279,10 @@ app.get('/api/global-prediction/history', async (req, res) => {
 // Proxies live UN/EC GDACS Active Floods telemetry directly from AI API
 app.get('/api/global-flood-hotspots', async (req, res) => {
     try {
-        const aiResponse = await axios.get(AI_API_URL + '/global-flood-hotspots', { timeout: 30_000 });
-        res.json(aiResponse.data);
+        const aiResponse = await axios.get(AI_API_URL + '/global-flood-hotspots', {
+            timeout: 30_000, validateStatus: status => status === 200 || status === 503
+        });
+        res.status(aiResponse.status).json(aiResponse.data);
     } catch (error) {
         console.error('🚨 Error fetching live flood hotspots from GDACS:', error.message);
         res.status(500).json({ error: 'Failed to retrieve live flood hotspots: ' + error.message });
@@ -313,32 +307,30 @@ app.get('/api/global-prediction/verification-metrics', async (req, res) => {
 app.post('/api/global-prediction/verify', async (req, res) => {
     try {
         console.log('🔍 Executing Closed-Loop Forecast Verification Audit...');
-        // Ingest latest observed mesh state
         const latestScan = await predictionStore.getLatestGlobalPrediction();
-        const observedMap = {};
-        if (latestScan && latestScan.geojson?.features) {
-            latestScan.geojson.features.forEach(f => {
-                const p = f.properties || {};
-                const hasGdacs = p.data_provenance?.satellite_alerts?.includes('OBSERVED') || (p.gdacs_alert != null);
-                
-                // Only provide genuine observations (satellite observation or in-situ gauge)
-                // GloFAS is modelled reanalysis, so it is strictly excluded from observed ground truth
-                if (hasGdacs) {
-                    observedMap[p.id] = {
-                        has_gdacs_alert: true,
-                        satellite_pass_confirmed: true,
-                        alert_level: p.gdacs_alert?.alertlevel || 'ORANGE'
-                    };
-                } else if (p.in_situ_gauge_stage_m !== undefined) {
-                    observedMap[p.id] = {
-                        in_situ_gauge_stage_m: p.in_situ_gauge_stage_m,
-                        in_situ_gauge_flood: p.in_situ_gauge_flood || false
-                    };
-                }
-                // If neither satellite pass nor in-situ gauge is available for this catchment,
-                // observedMap[p.id] is left undefined, which causes it to be marked DATA_UNAVAILABLE
-                // and excluded from accuracy metrics.
-            });
+        const observedMap = new Map();
+        for (const feature of latestScan?.geojson?.features || []) {
+            const props = feature.properties || {};
+            if (!props.id) continue;
+            const observations = observedMap.get(props.id) || [];
+            if (typeof props.in_situ_gauge_flood === 'boolean' && props.in_situ_gauge_observed_at_utc) {
+                observations.push({
+                    source: 'OBSERVED_GAUGE',
+                    flood_detected: props.in_situ_gauge_flood,
+                    observed_at: props.in_situ_gauge_observed_at_utc,
+                    coverage_start: props.in_situ_gauge_coverage_start_utc,
+                    coverage_end: props.in_situ_gauge_coverage_end_utc,
+                });
+            }
+            if (props.satellite_pass_confirmed === true && typeof props.sentinel_sar_water === 'boolean'
+                && props.sentinel_sar_acquired_at_utc) {
+                observations.push({
+                    source: 'SATELLITE_DERIVED_OBSERVATION',
+                    flood_detected: props.sentinel_sar_water,
+                    observed_at: props.sentinel_sar_acquired_at_utc,
+                });
+            }
+            observedMap.set(props.id, observations);
         }
 
         const auditedCount = await predictionStore.auditAndEvaluateVerifications(observedMap);
@@ -367,10 +359,11 @@ app.post('/api/predict-disaster', async (req, res) => {
         const aiResponse = await axios.post(
             AI_API_URL + '/predict-disaster',
             { lat: parseFloat(lat), lng: parseFloat(lng), radius_km: parseFloat(radius_km || 6.0), mc_samples: parseInt(mc_samples || 20, 10) },
-            { timeout: 60_000 }
+            { timeout: 60_000, validateStatus: status => status === 200 || status === 503 }
         );
 
         const data = aiResponse.data;
+        if (aiResponse.status === 503) return res.status(503).json(data);
         console.log(`✅ Prediction Complete: Risk=${data.prediction?.risk_level} (${data.prediction?.flood_probability_pct}%), Zones=${data.zone_summary?.total_zones}`);
 
         // Log to SQLite scan history
@@ -407,9 +400,10 @@ app.get('/api/live-factors', async (req, res) => {
         if (!lat || !lng) return res.status(400).json({ error: 'lat and lng query params are required' });
         const aiResponse = await axios.get(AI_API_URL + '/live-factors', {
             params: { lat, lng, radius_km: radius_km || 6.0 },
-            timeout: 25_000
+            timeout: 60_000,
+            validateStatus: status => status === 200 || status === 503
         });
-        res.json(aiResponse.data);
+        res.status(aiResponse.status).json(aiResponse.data);
     } catch (error) {
         res.status(500).json({ error: 'Failed to fetch live factors: ' + error.message });
     }
@@ -625,11 +619,10 @@ app.post('/api/forecast-flood', async (req, res) => {
         const aiResponse = await axios.post(
             AI_API_URL + '/forecast-flood',
             { flood_polygons, bbox, horizons: horizons ?? [6, 12, 24, 48] },
-            { timeout: 300_000 }  // 5 minutes
+            { timeout: 300_000, validateStatus: status => status === 200 || status === 503 }
         );
 
-        console.log('✅ AI Engine replied with flood forecast.');
-        res.json(aiResponse.data);
+        res.status(aiResponse.status).json(aiResponse.data);
 
     } catch (error) {
         console.error('🚨 Error in flood forecast:', error.message);
@@ -723,7 +716,7 @@ app.all(['/api/hydrology-station', '/api/drone-recon'], async (req, res) => {
         const glofasUrl = `https://flood-api.open-meteo.com/v1/flood?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&daily=river_discharge,river_discharge_mean,river_discharge_max,river_discharge_median&forecast_days=7`;
         
         // 2. ECMWF Atmospheric Weather & Soil Moisture
-        const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&current=precipitation,rain,wind_speed_10m&hourly=precipitation,soil_moisture_0_to_10cm&forecast_days=2`;
+        const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&current=precipitation,soil_moisture_0_to_1cm`;
 
         // 3. Copernicus DEM Elevation
         const demUrl = `https://api.open-meteo.com/v1/elevation?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}`;
@@ -743,13 +736,22 @@ app.all(['/api/hydrology-station', '/api/drone-recon'], async (req, res) => {
         const means = glofasData?.daily?.river_discharge_mean || [];
         const maxes = glofasData?.daily?.river_discharge_max || [];
 
-        const currentDischarge = discharges[0] != null ? discharges[0] : 0.0;
-        const currentMean = means[0] != null ? means[0] : (discharges[0] ?? 0.0);
-        const peakDischarge = discharges.length > 0 ? Math.max(...discharges.filter(v => v != null), currentDischarge) : currentDischarge;
+        const currentDischarge = discharges[0];
+        const currentMean = means[0];
+        const today = new Date().toISOString().slice(0, 10);
+        if (dates[0] !== today || !Number.isFinite(currentDischarge) || currentDischarge < 0 ||
+            !Number.isFinite(currentMean) || currentMean <= 0) {
+            return res.status(503).json({
+                status: 'unavailable',
+                error: 'Current GloFAS discharge or its baseline is unavailable.',
+                data_source: { is_live_telemetry: false }
+            });
+        }
+        const peakDischarge = Math.max(...discharges.filter(value => Number.isFinite(value) && value >= 0));
 
-        const soilMoisture = weatherData?.hourly?.soil_moisture_0_to_10cm?.[0] ?? 0.25;
-        const currentPrecip = weatherData?.current?.precipitation ?? 0.0;
-        const elevationM = demData?.elevation?.[0] ?? 0.0;
+        const soilMoisture = weatherData?.current?.soil_moisture_0_to_1cm ?? null;
+        const currentPrecip = weatherData?.current?.precipitation ?? null;
+        const elevationM = demData?.elevation?.[0] ?? null;
 
         const flowRatio = currentMean > 0 ? (currentDischarge / currentMean) : 1.0;
         const flowAnomalyPct = ((currentDischarge - currentMean) / (currentMean || 1)) * 100;
@@ -784,8 +786,9 @@ app.all(['/api/hydrology-station', '/api/drone-recon'], async (req, res) => {
         }));
 
         const responseData = {
+            status: [soilMoisture, currentPrecip, elevationM].every(Number.isFinite) ? 'success' : 'partial',
             station: {
-                name: `Copernicus GloFAS River Gauging Station`,
+                name: 'Copernicus GloFAS model grid cell',
                 lat: parseFloat(lat.toFixed(4)),
                 lng: parseFloat(lng.toFixed(4)),
                 elevation_m: elevationM,
@@ -800,15 +803,17 @@ app.all(['/api/hydrology-station', '/api/drone-recon'], async (req, res) => {
                 alert_badge: alertBadge,
                 alert_color: alertColor,
                 alert_description: alertDescription,
-                soil_moisture_m3m3: parseFloat(soilMoisture.toFixed(3)),
-                precipitation_rate_mmh: parseFloat(currentPrecip.toFixed(1))
+                soil_moisture_m3m3: Number.isFinite(soilMoisture) ? Number(soilMoisture.toFixed(3)) : null,
+                precipitation_rate_mmh: Number.isFinite(currentPrecip) ? Number(currentPrecip.toFixed(1)) : null
             },
             forecast_7day: forecastSeries,
             data_source: {
                 river_model: 'European Commission Copernicus GloFAS (ECMWF)',
                 atmospheric_model: 'ECMWF Integrated Forecasting System (IFS)',
                 elevation_model: 'Copernicus 30m Global DEM',
-                is_live_telemetry: true,
+                is_live_telemetry: false,
+                river_data_class: 'MODEL_FORECAST',
+                river_valid_date_utc: dates[0],
                 attribution: 'Open Access / European Centre for Medium-Range Weather Forecasts'
             },
             // Compatibility mappings
@@ -978,7 +983,7 @@ app.post('/api/impact/multiscale', async (req, res) => {
                 depth: depthVal,
                 sar_features: Array.isArray(sar_features) ? sar_features : null
             },
-            { timeout: 600_000 }
+            { timeout: 600_000, validateStatus: status => status === 200 || status === 503 }
         );
 
         // Persist authentic assessment snapshot into isolated MongoDB collection
@@ -1003,7 +1008,7 @@ app.post('/api/impact/multiscale', async (req, res) => {
             }
         }
 
-        res.json(aiResponse.data);
+        res.status(aiResponse.status).json(aiResponse.data);
     } catch (error) {
         console.error('🚨 Error in multi-scale Impact proxy:', error.message);
         res.status(500).json({ error: 'Failed to execute multi-scale impact assessment: ' + error.message });
@@ -1021,7 +1026,7 @@ app.get('/api/impact/history', async (req, res) => {
     }
 });
 
-app.post('/api/action/multiscale', async (req, res) => {
+app.post(['/api/action/multiscale', '/api/action-plan/generate'], async (req, res) => {
     try {
         const { lat, lng, budget, user_profile, time_horizon_hours, radius_km, sar_features } = req.body;
         if (lat == null || lng == null) {
@@ -1041,7 +1046,7 @@ app.post('/api/action/multiscale', async (req, res) => {
                 radius_km: parseFloat(radius_km || 6.0),
                 sar_features: Array.isArray(sar_features) ? sar_features : undefined
             },
-            { timeout: 600_000 }
+            { timeout: 600_000, validateStatus: status => status === 200 || status === 503 }
         );
 
         // Store into MongoDB action_plans collection for reproducible incident command records
@@ -1053,16 +1058,11 @@ app.post('/api/action/multiscale', async (req, res) => {
             }
         }
 
-        res.json(aiResponse.data);
+        res.status(aiResponse.status).json(aiResponse.data);
     } catch (error) {
         console.error('🚨 Error in multi-scale Action Plan proxy:', error.message);
         res.status(500).json({ error: 'Failed to execute multi-scale action plan: ' + error.message });
     }
-});
-
-app.post('/api/action-plan/generate', async (req, res) => {
-    req.url = '/api/action/multiscale';
-    return app._router.handle(req, res);
 });
 
 app.get('/api/action-plan/history', async (req, res) => {
@@ -1091,9 +1091,9 @@ app.post('/api/progressive/stage', async (req, res) => {
                 estimated_depth_m: parseFloat(estimated_depth_m || 1.0),
                 budget_usd: parseFloat(budget_usd || 100000.0)
             },
-            { timeout: 180_000 }
+            { timeout: 180_000, validateStatus: status => status === 200 || status === 503 }
         );
-        res.json(aiResponse.data);
+        res.status(aiResponse.status).json(aiResponse.data);
     } catch (error) {
         console.error('🚨 Error in progressive stage proxy:', error.message);
         res.status(500).json({ error: 'Failed to execute progressive stage: ' + error.message });

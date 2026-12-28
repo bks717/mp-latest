@@ -22,21 +22,25 @@ let liveHotspots = [];
 async function loadLiveHotspots() {
     try {
         const resp = await fetch('/api/global-flood-hotspots');
-        if (!resp.ok) return;
-        const data = await resp.json();
-        if (data.hotspots && data.hotspots.length > 0) {
-            liveHotspots = data.hotspots;
-            renderHotspotSelectors(liveHotspots);
+        if (!resp.ok) {
+            liveHotspots = [];
+            renderHotspotSelectors(liveHotspots, 'Flood hotspot feed unavailable');
+            return;
         }
+        const data = await resp.json();
+        liveHotspots = data.hotspots || [];
+        renderHotspotSelectors(liveHotspots, 'No active flood hotspots reported');
     } catch (e) {
         console.warn('Failed to fetch live GDACS flood hotspots:', e);
+        liveHotspots = [];
+        renderHotspotSelectors(liveHotspots, 'Flood hotspot feed unavailable');
     }
 }
 
-function renderHotspotSelectors(hotspots) {
+function renderHotspotSelectors(hotspots, emptyMessage = '') {
     const headerSel = document.getElementById('header-basin-select');
     if (headerSel) {
-        headerSel.innerHTML = '<option value="">🌍 Select Active Live Flood Event (UN GDACS)...</option>' +
+        headerSel.innerHTML = '<option value="">' + (hotspots.length ? '🌍 Select Active Live Flood Event (UN GDACS)...' : emptyMessage) + '</option>' +
             hotspots.map(h => {
                 const alertEmoji = h.alertlevel === 'Red' ? '🚨' : (h.alertlevel === 'Orange' ? '⚠️' : '🌊');
                 return `<option value="${h.lat}|${h.lng}|${h.name} (${h.country})">${alertEmoji} [${h.alertlevel || 'ACTIVE'}] ${h.name} (${h.country})</option>`;
@@ -54,6 +58,7 @@ function renderHotspotSelectors(hotspots) {
                 </button>
             `;
         }).join('');
+        if (!hotspots.length) grid.textContent = emptyMessage;
     }
 }
 
@@ -169,13 +174,8 @@ async function runUnifiedPrediction() {
         if (loader) loader.style.display = 'none';
         if (btn) btn.disabled = false;
 
-        if (!resp.ok) {
-            const errText = await resp.text();
-            throw new Error(`Server returned HTTP ${resp.status}: ${errText}`);
-        }
-
         const data = await resp.json();
-        if (data.status === 'error' || data.error) {
+        if (!resp.ok || data.status !== 'success' || data.error) {
             throw new Error(data.error || 'Prediction engine error');
         }
 
@@ -513,11 +513,12 @@ function renderLiveTelemetryCard(factors) {
     if (gauge) {
         if (stationEl) stationEl.textContent = gauge.station_name || gauge.station_id || 'USGS / CWC Gauging Network';
         if (flowEl) flowEl.textContent = gauge.discharge_m3s != null ? `${gauge.discharge_m3s} m³/s` : (gauge.value ? String(gauge.value).split('—')[1]?.trim() || String(gauge.value) : '-- m³/s');
-        if (stageEl) stageEl.textContent = gauge.stage_height_m != null ? `${gauge.stage_height_m} m` : 'Nominal';
+        const stage = gauge.stage_height_m ?? gauge.current_water_level_m;
+        if (stageEl) stageEl.textContent = stage != null ? `${stage} m` : 'Unavailable';
         if (badgeElGauge) {
             const isUsgs = gauge.source?.includes('USGS');
             const isCwc = gauge.source?.includes('CWC');
-            badgeElGauge.textContent = isUsgs ? 'USGS NWIS' : (isCwc ? 'CWC WRIS' : 'LIVE GAUGE');
+            badgeElGauge.textContent = gauge.status?.startsWith('MODEL_') ? 'GLOFAS MODEL' : isUsgs ? 'USGS NWIS' : (isCwc ? 'CWC WRIS' : 'GAUGE');
             const isDanger = gauge.status === 'DANGER_LEVEL_EXCEEDED' || (gauge.alert_level && gauge.alert_level.includes('DANGER'));
             badgeElGauge.style.background = isDanger ? 'rgba(239, 68, 68, 0.2)' : 'rgba(16, 185, 129, 0.15)';
             badgeElGauge.style.color = isDanger ? '#f87171' : '#34d399';
@@ -1240,13 +1241,8 @@ async function startComprehensiveFloodAssessment() {
             })
         });
 
-        if (!resp.ok) {
-            const errText = await resp.text();
-            throw new Error(`Server returned HTTP ${resp.status}: ${errText}`);
-        }
-
         const data = await resp.json();
-        if (data.status === 'error' || data.error) {
+        if (!resp.ok || data.status !== 'success' || data.error) {
             throw new Error(data.error || 'Prediction engine error');
         }
 

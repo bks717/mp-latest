@@ -36,6 +36,15 @@ function clearGlobalLayers() {
 /**
  * Initializes the Global Prediction workspace when the user clicks '🌍 Global Prediction'
  */
+function formatProbability(value, decimals = 0) {
+    return Number.isFinite(value) ? (value * 100).toFixed(decimals) + '%' : 'Unavailable';
+}
+
+function formatOnsetProbability(region) {
+    return region.probability_source === 'validated_flood_onset_forecast'
+        ? formatProbability(region.flood_occurrence_probability) : 'Unavailable';
+}
+
 async function initGlobalPredictionWorkspace() {
     console.log("🌍 Initializing Global Prediction Workspace...");
     initGlobalLayers();
@@ -72,10 +81,10 @@ async function fetchLatestGlobalPrediction() {
 
     try {
         const resp = await fetch('/api/global-prediction/latest');
-        if (!resp.ok) throw new Error(`HTTP error ${resp.status}`);
         const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP error ${resp.status}`);
 
-        if (data.status === 'success' || data.summary) {
+        if (data.status === 'success' || data.status === 'partial') {
             currentGlobalData = data;
             renderGlobalResults(data);
             if (statusBox) {
@@ -87,9 +96,8 @@ async function fetchLatestGlobalPrediction() {
             throw new Error(data.error || 'Failed to retrieve global prediction');
         }
     } catch (err) {
-        console.warn("⚠️ Latest global prediction fetch failed, triggering on-demand scan:", err.message);
-        if (statusBox) statusBox.innerHTML = 'Executing initial autonomous planetary scan...';
-        await executeGlobalScan();
+        console.warn("Latest global prediction unavailable:", err.message);
+        if (statusBox) statusBox.textContent = err.message;
     } finally {
         if (loader) loader.style.display = 'none';
     }
@@ -109,7 +117,7 @@ async function executeGlobalScan() {
 
     if (btn) btn.disabled = true;
     if (loader) loader.style.display = 'flex';
-    if (loaderText) loaderText.textContent = 'Batch querying ECMWF IFS (72h forecast) & Copernicus GloFAS across 77+ planetary basins...';
+    if (loaderText) loaderText.textContent = 'Querying ECMWF weather and Copernicus GloFAS for selected grid cells...';
     if (statusBox) statusBox.innerHTML = '⏳ Ingesting multi-source global telemetry (ECMWF, GloFAS, DEM, GDACS)...';
 
     try {
@@ -118,14 +126,14 @@ async function executeGlobalScan() {
             headers: { 'Content-Type': 'application/json' }
         });
 
-        if (!resp.ok) throw new Error(`HTTP error ${resp.status}`);
         const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP error ${resp.status}`);
 
-        if (data.status === 'success' || data.summary) {
+        if (data.status === 'success' || data.status === 'partial') {
             currentGlobalData = data;
             renderGlobalResults(data);
             if (statusBox) {
-                statusBox.innerHTML = `✅ Planetary scan completed. Persisted to MongoDB (Scan ID: <b>${data.scan_id}</b>).`;
+                statusBox.textContent = `Scan completed. ${data.summary?.grid_cells_unavailable || 0} cells unavailable.`;
             }
             if (typeof toast === 'function') {
                 toast(`🌍 Global Scan complete: ${data.summary?.emerging_threats_count || 0} emerging flood threats detected worldwide!`, 'warn', 4000);
@@ -137,7 +145,7 @@ async function executeGlobalScan() {
     } catch (err) {
         console.error("❌ Error running global prediction:", err);
         if (statusBox) {
-            statusBox.innerHTML = `❌ Scan failed: ${err.message}`;
+            statusBox.textContent = `Scan failed: ${err.message}`;
         }
         if (typeof toast === 'function') {
             toast(`Failed to complete global scan: ${err.message}`, 'err', 4000);
@@ -269,7 +277,7 @@ function renderGlobalMapMarkers(data) {
                     </div>
                     <div style="display:flex; justify-content:space-between; margin-bottom:3px;">
                         <span style="color:#94a3b8;">Calibrated Flood Prob:</span>
-                        <b style="color:#cbd5e1;">P(Flood): ${((p.flood_occurrence_probability || 0) * 100).toFixed(0)}%</b>
+                        <b style="color:#cbd5e1;">Onset probability: ${formatOnsetProbability(p)}</b>
                     </div>
                     <div style="display:flex; justify-content:space-between; margin-bottom:3px;">
                         <span style="color:#94a3b8;">Predicted Peak:</span>
@@ -319,7 +327,7 @@ function renderTopEmergingRegions(regions) {
         const peak = r.peak_risk_score || 0;
         const cur = r.flood_risk_score || r.current_risk_score || 0;
         const pQ2 = (r.discharge_exceedance_p_q2 || 0) * 100;
-        const pFlood = (r.flood_occurrence_probability || 0) * 100;
+        const pFlood = formatOnsetProbability(r);
         const typology = r.flood_typology?.label || '🌊 FLUVIAL';
 
         let color = '#10b981'; // Low: Green
@@ -366,7 +374,7 @@ function renderTopEmergingRegions(regions) {
                         </div>
                         <div>
                             <span style="color:#64748b; font-size:8.5px; text-transform:uppercase;">P(Flood)</span><br>
-                            <b style="color:#cbd5e1; font-size:12px;">${pFlood.toFixed(0)}%</b>
+                            <b style="color:#cbd5e1; font-size:12px;">${pFlood}</b>
                         </div>
                     </div>
                     <div style="display:flex; justify-content:space-between; font-size:9.5px; border-top:1px solid #1e293b; padding-top:3px; color:#94a3b8;">
@@ -624,8 +632,8 @@ function openRegionDrilldown(regionId) {
     if (exceedanceSubEl) exceedanceSubEl.textContent = `P(Q ≥ Q₅): ${pQ5}% · P(Q ≥ Q₂₀): ${pQ20}%`;
 
     // 3. Calibrated Flood Occurrence Probability
-    const pFlood = ((region.flood_occurrence_probability || 0) * 100).toFixed(0);
-    if (floodProbEl) floodProbEl.textContent = `P(Flood): ${pFlood}%`;
+    const pFlood = formatOnsetProbability(region);
+    if (floodProbEl) floodProbEl.textContent = `P(Flood): ${pFlood}`;
     if (trendEl) {
         trendEl.textContent = `TREND: ${(region.risk_trend || 'STABLE').replace('_', ' ')}`;
         if (region.risk_trend === 'RAPIDLY_INCREASING') trendEl.style.color = '#ef4444';
@@ -786,9 +794,9 @@ async function fetchVerificationMetrics() {
         const unavailEl = document.getElementById('verif-unavail');
         const listEl = document.getElementById('verif-recent-list');
 
-        if (csiEl) csiEl.textContent = `${((m.critical_success_index || 0.85) * 100).toFixed(1)}%`;
-        if (hitRateEl) hitRateEl.textContent = `${((m.hit_rate || 0.90) * 100).toFixed(1)}%`;
-        if (farEl) farEl.textContent = `${((m.false_alarm_ratio || 0.10) * 100).toFixed(1)}%`;
+        if (csiEl) csiEl.textContent = formatProbability(m.critical_success_index, 1);
+        if (hitRateEl) hitRateEl.textContent = formatProbability(m.hit_rate, 1);
+        if (farEl) farEl.textContent = formatProbability(m.false_alarm_ratio, 1);
 
         if (hitsEl) hitsEl.textContent = m.hits || 0;
         if (missesEl) missesEl.textContent = m.misses || 0;

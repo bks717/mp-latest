@@ -755,9 +755,14 @@ curl http://127.0.0.1:8000/docs
 
 ### 13.3 Alert Review (alert_review.html)
 1. Navigate to `http://localhost:3000/alert_review.html`
-2. Review candidates: P(Flood), Tier, Trust, Severity, Primary Driver, Exposed Population
-3. Approve / Reject / Cancel (Approve disabled for untrusted candidates)
-4. Export approved alerts as CAP 1.2 XML
+2. Configure `ALERT_OPERATOR_TOKENS` in the dashboard environment as a JSON object mapping operator IDs to unique, randomly generated bearer tokens of at least 32 characters. Compose reads the variable from the root environment or `.env`. For direct Node startup, set it in the shell or dashboard's own `.env`. Restart the dashboard after updating the configuration. Keep token values out of source control and use HTTPS for remote access.
+3. Enter your assigned token and select **Connect**. The page keeps the token in memory for this visit.
+4. Review pending candidates. Approval requires complete fresh evidence and valid model output. The authenticated operator and decision time are saved in MongoDB.
+5. Export approved, current candidates as restricted CAP 1.2 exercise XML.
+
+The Global Mesh GRU estimates susceptibility using historical flood-location labels. Its validation does not establish a probability of flood onset in a forecast window. Live scans can create review-only candidates from the physical risk index. The review table keeps that index separate from onset probability. Approval also requires independently verified forecast issue times. A provider's valid time alone cannot establish when a forecast was issued.
+
+The critical-workflow integration tests start disposable FastAPI, Express, and MongoDB services with controlled provider responses. Run `python -B -m pytest -q tests/test_critical_workflows.py` with the runtime dependencies installed and `mongod` on PATH. Set `CAP_SCHEMA_PATH` to the official CAP 1.2 XSD to enable schema validation of the exported XML.
 
 ### 13.4 SAR Radar (Live Tab)
 1. Run Sentinel-1 SAR multi-scale scan (5/10/15 km)

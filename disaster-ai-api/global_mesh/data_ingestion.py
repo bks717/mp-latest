@@ -91,6 +91,14 @@ _FRESH_DEM = "copernicus_dem"
 GRID_RES_DEG = 0.25
 
 
+def _valid_time_freshness(source: str, valid_time: Optional[str], retrieval: datetime) -> dict:
+    """Open-Meteo valid times inform scan coverage, but do not identify model runs."""
+    result = get_freshness_validator().validate(
+        source, forecast_valid_time=valid_time, retrieval_time=retrieval.isoformat()
+    )
+    return {**result, "timestamp_basis": "provider_valid_time_proxy"}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Cache helpers
 # ─────────────────────────────────────────────────────────────────────────────
@@ -341,7 +349,7 @@ class OpenMeteoClient:
             ),
             "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,precipitation",
             "past_days": 14,
-            "forecast_days": 3,
+            "forecast_days": 4,
         }
 
         data = self._get_with_retry(OPEN_METEO_FORECAST, params)
@@ -723,7 +731,7 @@ class GlobalMeshDataIngestion:
                 source_ts["ecmwf_observation"] = observation_time
 
             # Observed past rainfall
-            if precip:
+            if cur_idx >= 72 and len(precip) >= cur_idx and all(x is not None for x in precip[cur_idx - 72:cur_idx]):
                 past_24 = sum(float(x or 0.0) for x in precip[max(0, cur_idx - 24):cur_idx])
                 past_72 = sum(float(x or 0.0) for x in precip[max(0, cur_idx - 72):cur_idx])
                 obs.obs_precip_24h_mm = round(past_24, 1)
@@ -743,8 +751,8 @@ class GlobalMeshDataIngestion:
                 s01 = float(sm_0_1[cur_idx] or 0.0)
                 s13 = float(sm_3_9[cur_idx] or 0.0) if cur_idx < len(sm_3_9) else 0.0
                 obs.obs_soil_moisture_surface = round((s01 + s13) / 2.0, 4)
-            if cur_idx < len(sm_9_27):
-                obs.obs_soil_moisture_root = round(float(sm_9_27[cur_idx] or 0.0), 4)
+            if cur_idx < len(sm_9_27) and sm_9_27[cur_idx] is not None:
+                obs.obs_soil_moisture_root = round(float(sm_9_27[cur_idx]), 4)
 
             # Observed temperature, snow, CAPE
             if temps and cur_idx < len(temps):
@@ -755,7 +763,7 @@ class GlobalMeshDataIngestion:
                 obs.obs_cape_jkg = round(float(capes[cur_idx] or 0.0), 1)
 
             # Forecast rainfall
-            if precip:
+            if len(precip) >= cur_idx + 72 and all(x is not None for x in precip[cur_idx:cur_idx + 72]):
                 fcst_24 = sum(float(x or 0.0) for x in precip[cur_idx:min(len(precip), cur_idx + 24)])
                 fcst_72 = sum(float(x or 0.0) for x in precip[cur_idx:min(len(precip), cur_idx + 72)])
                 obs.fcst_precip_24h_mm = round(fcst_24, 1)
@@ -765,9 +773,8 @@ class GlobalMeshDataIngestion:
             all_freshness[_FRESH_OBS] = self.freshness_validator.validate(
                 _FRESH_OBS, observation_time=observation_time, retrieval_time=retrieval.isoformat()
             )
-            forecast_issue = current.get("time") or observation_time
-            all_freshness[_FRESH_FCST] = self.freshness_validator.validate(
-                _FRESH_FCST, forecast_issue_time=forecast_issue, retrieval_time=retrieval.isoformat()
+            all_freshness[_FRESH_FCST] = _valid_time_freshness(
+                _FRESH_FCST, current.get("time") or observation_time, retrieval
             )
 
             data_available = True
@@ -837,8 +844,8 @@ class GlobalMeshDataIngestion:
                 all_freshness[_FRESH_GLOFAS_OBS] = self.freshness_validator.validate(
                     _FRESH_GLOFAS_OBS, observation_time=observation_time, retrieval_time=retrieval.isoformat()
                 )
-                all_freshness[_FRESH_GLOFAS_FCST] = self.freshness_validator.validate(
-                    _FRESH_GLOFAS_FCST, forecast_issue_time=observation_time, retrieval_time=retrieval.isoformat()
+                all_freshness[_FRESH_GLOFAS_FCST] = _valid_time_freshness(
+                    _FRESH_GLOFAS_FCST, observation_time, retrieval
                 )
 
                 if cur_q is not None:
@@ -1009,7 +1016,7 @@ class GlobalMeshDataIngestion:
                 if observation_time:
                     source_ts["ecmwf_observation"] = observation_time
 
-                if precip:
+                if cur_idx >= 72 and len(precip) >= cur_idx and all(x is not None for x in precip[cur_idx - 72:cur_idx]):
                     past_24 = sum(float(x or 0.0) for x in precip[max(0, cur_idx - 24):cur_idx])
                     past_72 = sum(float(x or 0.0) for x in precip[max(0, cur_idx - 72):cur_idx])
                     obs.obs_precip_24h_mm = round(past_24, 1)
@@ -1027,8 +1034,8 @@ class GlobalMeshDataIngestion:
                     s01 = float(sm_0_1[cur_idx] or 0.0)
                     s13 = float(sm_3_9[cur_idx] or 0.0) if cur_idx < len(sm_3_9) else 0.0
                     obs.obs_soil_moisture_surface = round((s01 + s13) / 2.0, 4)
-                if cur_idx < len(sm_9_27):
-                    obs.obs_soil_moisture_root = round(float(sm_9_27[cur_idx] or 0.0), 4)
+                if cur_idx < len(sm_9_27) and sm_9_27[cur_idx] is not None:
+                    obs.obs_soil_moisture_root = round(float(sm_9_27[cur_idx]), 4)
 
                 if temps and cur_idx < len(temps):
                     obs.obs_temperature_c = round(float(temps[cur_idx] or 0.0), 1)
@@ -1037,7 +1044,7 @@ class GlobalMeshDataIngestion:
                 if capes and cur_idx < len(capes):
                     obs.obs_cape_jkg = round(float(capes[cur_idx] or 0.0), 1)
 
-                if precip:
+                if len(precip) >= cur_idx + 72 and all(x is not None for x in precip[cur_idx:cur_idx + 72]):
                     fcst_24 = sum(float(x or 0.0) for x in precip[cur_idx:min(len(precip), cur_idx + 24)])
                     fcst_72 = sum(float(x or 0.0) for x in precip[cur_idx:min(len(precip), cur_idx + 72)])
                     obs.fcst_precip_24h_mm = round(fcst_24, 1)
@@ -1047,9 +1054,8 @@ class GlobalMeshDataIngestion:
                 all_freshness[_FRESH_OBS] = self.freshness_validator.validate(
                     _FRESH_OBS, observation_time=observation_time, retrieval_time=retrieval.isoformat()
                 )
-                forecast_issue = current.get("time") or observation_time
-                all_freshness[_FRESH_FCST] = self.freshness_validator.validate(
-                    _FRESH_FCST, forecast_issue_time=forecast_issue, retrieval_time=retrieval.isoformat()
+                all_freshness[_FRESH_FCST] = _valid_time_freshness(
+                    _FRESH_FCST, current.get("time") or observation_time, retrieval
                 )
                 data_available = True
             else:
@@ -1114,8 +1120,8 @@ class GlobalMeshDataIngestion:
                     all_freshness[_FRESH_GLOFAS_OBS] = self.freshness_validator.validate(
                         _FRESH_GLOFAS_OBS, observation_time=observation_time, retrieval_time=retrieval.isoformat()
                     )
-                    all_freshness[_FRESH_GLOFAS_FCST] = self.freshness_validator.validate(
-                        _FRESH_GLOFAS_FCST, forecast_issue_time=observation_time, retrieval_time=retrieval.isoformat()
+                    all_freshness[_FRESH_GLOFAS_FCST] = _valid_time_freshness(
+                        _FRESH_GLOFAS_FCST, observation_time, retrieval
                     )
 
                     if cur_q is not None:

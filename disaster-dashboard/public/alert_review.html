@@ -64,9 +64,9 @@
     </header>
     <div class="toolbar">
       <span class="status-pill dry_run" id="modeBadge">DRY RUN — No alerts will be sent</span>
-      <span class="status-pill" id="modeBadge2">Mode: DRY RUN</span>
+      <label for="operatorToken">Operator token</label><input type="password" id="operatorToken" autocomplete="off" spellcheck="false"><button class="btn secondary" onclick="connectOperator()">Connect</button>
       <button class="btn primary" onclick="refreshCandidates()">Refresh Candidates</button>
-      <button class="btn secondary" onclick="exportCAP()">Export CAP 1.2 (All Approved)</button>
+      <button class="btn secondary" onclick="exportCAP()">Export CAP 1.2 Exercise</button>
     </div>
 
     <div style="margin-top: 16px;">
@@ -76,9 +76,10 @@
             <th>Cell ID</th>
             <th>Region</th>
             <th>Lat / Lng</th>
-            <th>P(Flood)</th>
+            <th>Onset probability</th>
+            <th>Peak risk index</th>
             <th>Tier</th>
-            <th>Trust</th>
+            <th>Approval eligibility</th>
             <th>Severity</th>
             <th>Primary Driver</th>
             <th>Exposed Pop.</th>
@@ -87,7 +88,7 @@
           </tr>
         </thead>
         <tbody id="candidateTable">
-          <tr><td colspan="11" class="empty-state">Loading candidates…</td></tr>
+          <tr><td colspan="12" class="empty-state">Loading candidates…</td></tr>
         </tbody>
       </table>
     </div>
@@ -105,95 +106,129 @@
   <div class="toast success" id="toast">Operation successful</div>
 
 <script>
-const API_BASE = '/api';
+
+const API_BASE = '/api/alert';
 let candidates = [];
-let selectedIds = new Set();
+let operatorToken = '';
+let refreshSequence = 0;
+
+function setTableMessage(message) {
+  const row = document.createElement('tr');
+  const cell = row.insertCell();
+  cell.colSpan = 12;
+  cell.className = 'empty-state';
+  cell.textContent = message;
+  document.getElementById('candidateTable').replaceChildren(row);
+}
+
+async function alertRequest(path, body) {
+  if (!operatorToken) throw new Error('Enter your alert operator token.');
+  const options = { headers: { Authorization: 'Bearer ' + operatorToken }, cache: 'no-store' };
+  if (body) {
+    options.method = 'POST';
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(API_BASE + path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || 'Alert review request failed.');
+  return data;
+}
+
+function connectOperator() {
+  const input = document.getElementById('operatorToken');
+  operatorToken = input.value.trim();
+  input.value = '';
+  clearCAP();
+  refreshCandidates();
+}
 
 async function refreshCandidates() {
-  const tbody = document.getElementById('candidateTable');
+  const sequence = ++refreshSequence;
+  if (!operatorToken) {
+    candidates = [];
+    setTableMessage('Enter your alert operator token to load candidates.');
+    return;
+  }
   try {
-    const res = await fetch(`${API_BASE}/alert/candidates`);
-    const data = await res.json();
-    candidates = data.candidates || [];
+    const data = await alertRequest('/candidates');
+    if (sequence !== refreshSequence) return;
+    candidates = data.candidates;
     render();
-  } catch (e) {
-    tbody.innerHTML = '<tr><td colspan="11" class="empty-state">Failed to load candidates: ' + e.message + '</td></tr>';
+  } catch (error) {
+    if (sequence !== refreshSequence) return;
+    candidates = [];
+    setTableMessage(error.message);
   }
 }
 
 function render() {
   const tbody = document.getElementById('candidateTable');
   if (!candidates.length) {
-    tbody.innerHTML = '<tr><td colspan="11" class="empty-state">No alert candidates. Run a global scan first.</td></tr>';
+    setTableMessage('No alert candidates. Run a global scan first.');
     return;
   }
+  tbody.replaceChildren();
+  for (const candidate of candidates) {
+    const row = tbody.insertRow();
+    const coordinates = candidate.lat != null && candidate.lon != null
+      ? Number(candidate.lat).toFixed(4) + ', ' + Number(candidate.lon).toFixed(4) : '—';
+    for (const value of [
+      candidate.cell_id, candidate.region_name, coordinates,
+      candidate.probability_source === 'validated_flood_onset_forecast' &&
+        Number.isFinite(candidate.predicted_flood_probability)
+        ? (100 * candidate.predicted_flood_probability).toFixed(1) + '%' : 'Unavailable',
+      Number.isFinite(candidate.peak_risk_score) ? candidate.peak_risk_score.toFixed(1) + '/100' : null,
+      candidate.risk_tier, candidate.approval_block || 'Eligible',
+      candidate.severity, candidate.primary_driver, candidate.estimated_exposed_pop, candidate.status,
+    ]) {
+      row.insertCell().textContent = value ?? '—';
+    }
+    const actions = row.insertCell();
+    if (candidate.status === 'PENDING') {
+      addDecisionButton(actions, candidate, 'Approve', 'APPROVE', candidate.approval_block);
+      addDecisionButton(actions, candidate, 'Reject', 'REJECT');
+    } else if (candidate.status === 'APPROVED') {
+      addDecisionButton(actions, candidate, 'Cancel', 'CANCEL');
+    }
+  }
+}
 
-  tbody.innerHTML = candidates.map(c => `
-    <tr>
-      <td><code>${c.cell_id}</code></td>
-      <td>${c.region_name || '—'}</td>
-      <td>${(c.lat != null && c.lon != null) ? Number(c.lat).toFixed(4) + ', ' + Number(c.lon).toFixed(4) : '<span style="color:#94a3b8;font-style:italic;">—</span>'}</td>
-      <td>${((c.predicted_flood_probability != null && c.predicted_flood_probability > 0) ? c.predicted_flood_probability : (c.peak_risk_score||0)/100).toFixed(3)}</td>
-      <td><span class="badge ${c.risk_tier}">${c.risk_tier}</span></td>
-      <td><span class="badge ${c.trust_flag?'trusted':'untrusted'}">${c.trust_flag?'Trusted':'Untrusted'}</span></td>
-      <td>${c.severity || '—'}</td>
-      <td>${c.primary_driver || '—'}</td>
-      <td>${(c.estimated_exposed_pop||0).toLocaleString()}</td>
-      <td>
-        <span class="status-pill status-${(c.status || 'pending').toLowerCase()}">${c.status || 'PENDING'}</span>
-      </td>
-      <td>
-        <div class="btn-group">
-          ${c.trust_flag ? `<button class="btn approve" onclick="decide('${c.candidate_id}','APPROVE')">Approve</button>` : '<button class="btn" disabled>Untrusted</button>'}
-          <button class="btn reject" onclick="decide('${c.candidate_id}','REJECT')">Reject</button>
-          <button class="btn cancel" onclick="decide('${c.candidate_id}','CANCEL')">Cancel</button>
-        </div>
-      </td>
-    </tr>
-  `).join('');
+function addDecisionButton(cell, candidate, label, action, blocked) {
+  const button = document.createElement('button');
+  button.className = 'btn ' + action.toLowerCase();
+  button.textContent = label;
+  button.disabled = Boolean(blocked);
+  if (blocked) button.title = blocked;
+  button.addEventListener('click', () => decide(candidate.candidate_id, action));
+  cell.append(button);
+}
+
+function clearCAP() {
+  document.getElementById('capBox').textContent = '';
+  document.getElementById('capSection').style.display = 'none';
 }
 
 async function decide(candidateId, action) {
+  clearCAP();
   try {
-    const res = await fetch(`${API_BASE}/alert/decide`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ candidate_id: candidateId, action })
-    });
-    const data = await res.json();
-    if (res.ok) {
-      showToast('Decision recorded: ' + action);
-      refreshCandidates();
-    } else {
-      showToast('Error: ' + (data.error || 'unknown'), 'error');
-    }
-  } catch (e) {
-    showToast('Error: ' + e.message, 'error');
+    const data = await alertRequest('/decide', { candidate_id: candidateId, action });
+    showToast('Decision recorded: ' + data.action);
+  } catch (error) {
+    showToast(error.message, 'error');
   }
+  await refreshCandidates();
 }
 
 async function exportCAP() {
-  const approved = candidates.filter(c => c.status === 'APPROVED' || c._decision === 'APPROVED' || c.operator_decision === 'APPROVED');
-  if (!approved.length) {
-    showToast('No approved candidates to export', 'error');
-    return;
-  }
+  clearCAP();
   try {
-    const res = await fetch(`${API_BASE}/alert/cap/export`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ candidate_ids: approved.map(c => c.candidate_id) })
-    });
-    const data = await res.json();
-    if (res.ok) {
-      document.getElementById('capBox').textContent = data.cap_xml;
-      document.getElementById('capSection').style.display = 'block';
-      showToast('CAP 1.2 exported (' + data.count + ' alerts)');
-    } else {
-      showToast('Error: ' + (data.error || 'unknown'), 'error');
-    }
-  } catch (e) {
-    showToast('Error: ' + e.message, 'error');
+    const data = await alertRequest('/cap/export', {});
+    document.getElementById('capBox').textContent = data.cap_xml;
+    document.getElementById('capSection').style.display = 'block';
+    showToast('CAP 1.2 exercise exported (' + data.count + ' alerts)');
+  } catch (error) {
+    showToast(error.message, 'error');
   }
 }
 

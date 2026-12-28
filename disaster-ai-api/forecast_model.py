@@ -367,25 +367,22 @@ class HeuristicForecastService:
     def _fetch_open_meteo_weather(self, lat: float, lon: float, hours: int = 72) -> Tuple[List[float], float, float]:
         """Fetch live ECMWF hourly precipitation, soil moisture, and Copernicus DEM elevation"""
         precip_series = []
-        soil_moisture = 0.28
-        elevation_m = 85.0
+        soil_moisture = None
+        elevation_m = None
         
         try:
-            url = f"https://api.open-meteo.com/v1/forecast?latitude={lat:.4f}&longitude={lon:.4f}&hourly=precipitation,rain,soil_moisture_0_to_10cm&current=precipitation,soil_moisture_0_to_10cm&forecast_days=3"
+            url = f"https://api.open-meteo.com/v1/forecast?latitude={lat:.4f}&longitude={lon:.4f}&hourly=precipitation&current=soil_moisture_0_to_1cm&forecast_hours={hours}"
             r = requests.get(url, headers={'User-Agent': 'FloodWatch/2.0'}, timeout=8)
             if r.status_code == 200:
                 data = r.json()
                 precip = data.get("hourly", {}).get("precipitation", [])
                 if precip:
                     precip_series = [float(x) for x in precip[:hours]]
-                sm = data.get("current", {}).get("soil_moisture_0_to_10cm")
+                sm = data.get("current", {}).get("soil_moisture_0_to_1cm")
                 if sm is not None:
                     soil_moisture = float(sm)
         except Exception as e:
             logger.warning(f"Open-Meteo weather fetch failed: {e}")
-
-        if not precip_series:
-            precip_series = [0.0] * hours
 
         try:
             url_dem = f"https://api.open-meteo.com/v1/elevation?latitude={lat:.4f}&longitude={lon:.4f}"
@@ -413,7 +410,15 @@ class HeuristicForecastService:
         coords_str = f"{abs(c_lat):.4f}° {lat_dir}, {abs(c_lon):.4f}° {lng_dir}"
 
         # Fetch real rainfall, soil moisture, and DEM elevation
-        rainfall_series, soil_moisture, elevation_m = self._fetch_open_meteo_weather(c_lat, c_lon, max(horizons) + 12)
+        rainfall_series, soil_moisture, elevation_m = self._fetch_open_meteo_weather(c_lat, c_lon, max(horizons))
+        if (len(rainfall_series) < max(horizons) or soil_moisture is None or elevation_m is None
+                or not np.isfinite([*rainfall_series, soil_moisture, elevation_m]).all()):
+            return {
+                "status": "unavailable",
+                "error": "Forecast weather, soil moisture, or terrain data is unavailable.",
+                "forecasts": {},
+                "bbox": bbox,
+            }
 
         flood_union = unary_union(flood_gdf.geometry.tolist())
         try:
@@ -423,7 +428,7 @@ class HeuristicForecastService:
 
         forecasts = {}
         for horizon in horizons:
-            accum_rain = sum(rainfall_series[:horizon]) if len(rainfall_series) >= horizon else 0.0
+            accum_rain = sum(rainfall_series[:horizon])
             rain_rate = accum_rain / max(horizon, 1)
 
             # Hydrodynamic spread velocity scaled by real rainfall and soil saturation

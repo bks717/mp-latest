@@ -5832,6 +5832,8 @@ async function loadHydrologyStation() {
 
     } catch (err) {
         console.error('Error fetching hydrology data:', err);
+        hydroData = null;
+        hydroLayers?.clearLayers();
         if (loader) loader.style.display = 'none';
         if (btn) btn.disabled = false;
         toast('Hydrology query failed: ' + err.message, 'err');
@@ -5854,8 +5856,8 @@ function renderHydrologyUi(data) {
 
     if (disEl) disEl.textContent = `${h.current_discharge_m3s.toLocaleString()} m³/s`;
     if (meanEl) meanEl.textContent = `${h.historical_mean_m3s.toLocaleString()} m³/s`;
-    if (soilEl) soilEl.textContent = `${h.soil_moisture_m3m3} m³/m³`;
-    if (elevEl) elevEl.textContent = `${s.elevation_m} m`;
+    if (soilEl) soilEl.textContent = h.soil_moisture_m3m3 == null ? 'Unavailable' : `${h.soil_moisture_m3m3} m³/m³`;
+    if (elevEl) elevEl.textContent = s.elevation_m == null ? 'Unavailable' : `${s.elevation_m} m`;
 
     const stageCard = document.getElementById('hydro-stage-card');
     const stageTitle = document.getElementById('hydro-stage-title');
@@ -5886,24 +5888,24 @@ function renderHydrologyUi(data) {
     const series = data.forecast_7day || [];
     if (listEl) {
         listEl.innerHTML = series.map((item, i) => {
-            const flowVal = item.discharge_m3s != null ? item.discharge_m3s : 0;
-            const meanVal = item.mean_m3s != null ? item.mean_m3s : 1;
-            const pct = Math.min(100, Math.round((flowVal / Math.max(h.peak_forecast_m3s, 1)) * 100));
-            const diffPct = Math.round(((flowVal - meanVal) / meanVal) * 100);
+            const flowVal = item.discharge_m3s;
+            const meanVal = item.mean_m3s;
+            const pct = flowVal == null ? 0 : Math.min(100, Math.round((flowVal / Math.max(h.peak_forecast_m3s, 1)) * 100));
+            const diffPct = flowVal == null || !(meanVal > 0) ? null : Math.round(((flowVal - meanVal) / meanVal) * 100);
             const diffColor = diffPct >= 40 ? '#ef4444' : (diffPct >= 15 ? '#fbbf24' : '#34d399');
 
             return `
                 <div style="background: var(--bg-2); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; margin-bottom: 6px;">
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 4px;">
                         <span style="font-weight:700; font-size:11.5px; color:#f1f5f9;">📅 ${item.date}</span>
-                        <span style="font-size:12px; font-weight:800; color:#38bdf8;">${flowVal.toLocaleString()} m³/s</span>
+                        <span style="font-size:12px; font-weight:800; color:#38bdf8;">${flowVal == null ? 'Unavailable' : flowVal.toLocaleString() + ' m³/s'}</span>
                     </div>
                     <div style="background: rgba(255,255,255,0.08); height: 6px; border-radius: 3px; overflow: hidden; margin-bottom: 4px;">
                         <div style="background: var(--accent); width: ${pct}%; height: 100%;"></div>
                     </div>
                     <div style="display:flex; justify-content:space-between; font-size:10.5px; color:var(--text-2);">
-                        <span>Baseline: ${meanVal.toLocaleString()} m³/s</span>
-                        <span style="color:${diffColor}; font-weight:600;">${diffPct >= 0 ? '+' : ''}${diffPct}% vs normal</span>
+                        <span>Baseline: ${meanVal == null ? 'Unavailable' : meanVal.toLocaleString() + ' m³/s'}</span>
+                        <span style="color:${diffColor}; font-weight:600;">${diffPct == null ? '' : (diffPct >= 0 ? '+' : '') + diffPct + '% vs normal'}</span>
                     </div>
                 </div>
             `;
@@ -5938,14 +5940,14 @@ function renderHydrologyMapMarker(data) {
     const popupHtml = `
         <div style="font-family:'Inter',system-ui,sans-serif; min-width:260px; max-width:300px; color:#f1f5f9;">
             <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid rgba(255,255,255,0.12); padding-bottom:6px; margin-bottom:8px;">
-                <span style="font-weight:700; font-size:13px; color:#38bdf8;">🌊 Copernicus GloFAS Hydro Station</span>
+                <span style="font-weight:700; font-size:13px; color:#38bdf8;">🌊 Copernicus GloFAS model grid cell</span>
                 <span class="chip" style="font-size:9.5px; background:${h.alert_color}22; color:${h.alert_color};">${h.alert_stage}</span>
             </div>
             <div style="font-size:12px; line-height:1.6; margin-bottom:8px;">
-                <div>🌊 Live River Discharge: <b style="color:#38bdf8; font-size:13px;">${h.current_discharge_m3s.toLocaleString()} m³/s</b></div>
+                <div>🌊 Modelled River Discharge: <b style="color:#38bdf8; font-size:13px;">${h.current_discharge_m3s.toLocaleString()} m³/s</b></div>
                 <div>📊 10-Yr Historical Mean: <b>${h.historical_mean_m3s.toLocaleString()} m³/s</b> (${h.flow_anomaly_pct >= 0 ? '+' : ''}${h.flow_anomaly_pct}%)</div>
-                <div>💧 Soil Saturation: <b>${h.soil_moisture_m3m3} m³/m³</b></div>
-                <div>🏔️ DEM Elevation: <b>${s.elevation_m} meters</b></div>
+                <div>💧 Soil Moisture: <b>${h.soil_moisture_m3m3 == null ? 'Unavailable' : h.soil_moisture_m3m3 + ' m³/m³'}</b></div>
+                <div>🏔️ DEM Elevation: <b>${s.elevation_m == null ? 'Unavailable' : s.elevation_m + ' meters'}</b></div>
                 <div>📍 Catchment GPS: <b style="font-family:'JetBrains Mono',monospace; font-size:11px;">${s.coordinates}</b></div>
             </div>
             <div style="font-size:11px; color:#94a3b8; background:rgba(255,255,255,0.05); padding:6px 8px; border-radius:6px; border:1px solid rgba(255,255,255,0.08);">
@@ -6048,7 +6050,7 @@ try {
                 </div>
                 <div>
                     <div style="font-size:9px; text-transform:uppercase; color:#94a3b8; font-weight:600;">3. CALIBRATED OCCURRENCE</div>
-                    <div id="gmodal-flood-prob" style="font-size:16px; font-weight:700; font-family:'JetBrains Mono'; color:#cbd5e1; margin-top:2px;">P(Flood): 0%</div>
+                    <div id="gmodal-flood-prob" style="font-size:16px; font-weight:700; font-family:'JetBrains Mono'; color:#cbd5e1; margin-top:2px;">P(Flood): Unavailable</div>
                     <div id="gmodal-trend" style="font-size:9.5px; font-weight:600; color:#94a3b8; margin-top:2px;">TREND: STABLE</div>
                 </div>
             </div>

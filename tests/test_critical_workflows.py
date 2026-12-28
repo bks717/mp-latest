@@ -1,0 +1,421 @@
+
+"""Run with python -B -m pytest -q tests/test_critical_workflows.py.
+Requires the API dependencies, Node dependencies, and mongod on PATH.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from xml.etree import ElementTree
+
+from pymongo import MongoClient
+import pytest
+import requests
+
+REPO = Path(__file__).resolve().parents[1]
+POINT = {"lat": 26, "lng": 91}
+TOKEN = "fixture-operator-" + "a" * 32
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+CAP = {"cap": "urn:oasis:names:tc:emergency:cap:1.2"}
+
+# Provider doubles are installed at the HTTP-client boundary. The servers,
+# scoring code, policy checks, MongoDB writes, and API responses are real.
+AI_FIXTURE = """
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
+import requests
+import uvicorn
+
+def fetch(self, method, url, **kwargs):
+    parts = urlsplit(url)
+    lat = float(parse_qs(parts.query).get('latitude', ['0'])[0].split(',')[0])
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    dates = [(now.date() + timedelta(days=i)).isoformat() for i in range(7)]
+    response = requests.Response()
+    response.status_code = 200
+    if 'gdacs.org' in parts.netloc and method == 'GET':
+        data = {'features': []}
+    elif lat < 27:
+        raise requests.ConnectionError('fixture outage')
+    elif parts.path == '/v1/flood':
+        if lat == 28:
+            dates[0] = (now.date() - timedelta(days=3)).isoformat()
+        data = {'daily': {'time': dates, 'river_discharge': [0]*7, 'river_discharge_mean': [10]*7}}
+    elif parts.path == '/v1/forecast':
+        hours = [(now + timedelta(hours=i)).strftime('%Y-%m-%dT%H:%M') for i in range(-72, 96)]
+        hourly = {key: [value] * len(hours) for key, value in {
+            'precipitation': 0, 'temperature_2m': 19, 'relative_humidity_2m': 60,
+            'surface_pressure': 1013, 'wind_speed_10m': 2, 'cape': 0, 'soil_moisture_0_to_1cm': 0,
+            'soil_moisture_1_to_3cm': 0, 'soil_moisture_3_to_9cm': .30, 'soil_moisture_9_to_27cm': .30
+        }.items()}
+        if lat == 29:
+            hourly['precipitation'][72] = None
+        data = {'hourly': {'time': hours, **hourly}, 'current': {'soil_moisture_0_to_1cm': 0}}
+    elif parts.path == '/v1/elevation':
+        data = {'elevation': [0, 1, 2, 3, 4]}
+    else:
+        raise requests.ConnectionError('unconfigured fixture provider')
+    import json
+    response._content = json.dumps(data).encode()
+    return response
+
+requests.Session.request = fetch
+import main
+
+def osm(lat, lon, radius):
+    return {'status': 'AVAILABLE', 'estimated_impervious_pct': 0}, None
+main.temporal_engine._fetch_osm_features = osm
+
+def hazard(*args, **kwargs):
+    return {'geojson': {'type': 'FeatureCollection', 'features': []}}
+main.hazard_generator.generate_spatial_hazard = hazard
+for method in ('_fetch_usgs_gauge_telemetry', '_fetch_cwc_india_telemetry',
+               '_fetch_nasa_gpm_precipitation', '_fetch_soilgrids_data', '_fetch_worldpop_demographics'):
+    setattr(main.data_collector, method, lambda *a, **kw: None)
+
+from global_mesh.data_ingestion import CellObservation
+def unavailable_cells(cells, **kwargs):
+    now = datetime.now(timezone.utc).isoformat()
+    return [
+        CellObservation(cell_id=cell_id, lat=lat, lon=lon, retrieved_at_utc=now)
+        for cell_id, lat, lon in cells
+    ]
+main.global_engine.ingestion.fetch_gdacs_alerts = lambda: []
+main.global_engine.ingestion.observe_cells = unavailable_cells
+
+uvicorn.run(main.app, host='127.0.0.1', port=int(__import__('os').environ['TEST_API_PORT']))
+"""
+
+NODE_FIXTURE = """
+const axios = require('axios');
+axios.interceptors.request.use(config => {
+  const url = new URL(config.url);
+  if (!url.hostname.endsWith('open-meteo.com')) return config;
+  const lat = Number(url.searchParams.get('latitude'));
+  config.adapter = async () => {
+    if (lat < 27 || !url.hostname.startsWith('flood-api.')) throw new Error('fixture outage');
+    const date = new Date(Date.now() - (lat === 28 ? 3 * 86400000 : 0)).toISOString().slice(0, 10);
+    return { status: 200, data: { daily: { time: [date], river_discharge: [0], river_discharge_mean: [10] } } };
+  };
+  return config;
+});
+"""
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def wait_for(process, port, log):
+    deadline = time.monotonic() + 55
+    while time.monotonic() < deadline and process.poll() is None:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                return
+        except OSError:
+            time.sleep(0.2)
+    pytest.fail(f"Port {port} did not start.\n{log.read_text(encoding='utf-8', errors='replace')[-5000:]}")
+
+
+@pytest.fixture(scope="module")
+def stack(tmp_path_factory):
+    for executable in ("mongod", "node"):
+        if not shutil.which(executable):
+            pytest.skip(f"{executable} is required for the integration test")
+    scratch = tmp_path_factory.mktemp("floodwatch-critical")
+    api = scratch / "ai"
+    dashboard = scratch / "dashboard"
+    api.mkdir()
+    dashboard.mkdir()
+    for pattern in ("*.py", "*.pth"):
+        for file in (REPO / "disaster-ai-api").glob(pattern):
+            shutil.copy2(file, api)
+    shutil.copytree(
+        REPO / "disaster-ai-api" / "global_mesh", api / "global_mesh",
+        ignore=shutil.ignore_patterns("__pycache__", "cache"),
+    )
+    for file in (REPO / "disaster-dashboard").glob("*.js"):
+        shutil.copy2(file, dashboard)
+    for directory in ("alerts", "public"):
+        shutil.copytree(REPO / "disaster-dashboard" / directory, dashboard / directory)
+    (api / "test_provider_launcher.py").write_text(AI_FIXTURE, encoding="utf-8")
+    (dashboard / "test_providers.cjs").write_text(NODE_FIXTURE, encoding="utf-8")
+    mongo_port, api_port, web_port, closed_web_port = [free_port() for _ in range(4)]
+    mongo_uri = f"mongodb://127.0.0.1:{mongo_port}"
+    env = {
+        **os.environ,
+        "MONGO_URI": mongo_uri, "MONGODB_URI": mongo_uri, "MONGODB_DB": "floodwatch",
+        "API_URL": f"http://127.0.0.1:{api_port}", "TEST_API_PORT": str(api_port),
+        "PORT": str(web_port), "OMP_NUM_THREADS": "2", "PYTHONIOENCODING": "utf-8",
+        "NODE_PATH": str(REPO / "disaster-dashboard" / "node_modules"),
+        "ALERT_OPERATOR_TOKENS": json.dumps({"exercise-reviewer": TOKEN}), "ALERT_MODE": "dry_run",
+    }
+    db_dir = scratch / "mongo"
+    db_dir.mkdir()
+    with ExitStack() as cleanup:
+        def launch(name, command, cwd, port, settings=env):
+            log = scratch / f"{name}.log"
+            stream = cleanup.enter_context(log.open("wb"))
+            child = subprocess.Popen(command, cwd=cwd, env=settings, stdout=stream, stderr=subprocess.STDOUT)
+            cleanup.callback(stop, child)
+            wait_for(child, port, log)
+
+        launch("mongo", ["mongod", "--bind_ip", "127.0.0.1", "--port", str(mongo_port), "--dbpath", str(db_dir)], scratch, mongo_port)
+        launch("api", [sys.executable, "-B", "test_provider_launcher.py"], api, api_port)
+        launch("dashboard", ["node", "--require", "./test_providers.cjs", "server.js"], dashboard, web_port)
+        launch("closed-dashboard", ["node", "--require", "./test_providers.cjs", "server.js"], dashboard,
+               closed_web_port, {**env, "PORT": str(closed_web_port), "ALERT_OPERATOR_TOKENS": ""})
+        client = cleanup.enter_context(MongoClient(mongo_uri, serverSelectionTimeoutMS=3000))
+        yield f"http://127.0.0.1:{web_port}", f"http://127.0.0.1:{closed_web_port}", client.floodwatch
+
+
+def post(base, path, body, **kwargs):
+    return requests.post(base + "/api/" + path, json=body, timeout=20, **kwargs)
+
+
+def test_missing_inputs_withhold_predictions_and_plans(stack):
+    base, _, db = stack
+    previous = db.predictions.count_documents({})
+    for path in ("unified-prediction", "predict-disaster", "action/multiscale", "action-plan/generate"):
+        result = post(base, path, POINT)
+        assert result.status_code == 503, (path, result.text)
+        assert result.json()["status"] == "unavailable"
+        assert not {"prediction", "actions", "tcn_attention_forecast", "deep_ensemble_uncertainty"} & result.json().keys()
+    factors = requests.get(base + "/api/live-factors", params=POINT, timeout=20)
+    assert factors.status_code == 503 and "factors" not in factors.json()
+    assert db.predictions.count_documents({}) == previous
+
+    for lat in (28, 29):
+        result = post(base, "unified-prediction", {**POINT, "lat": lat})
+        assert result.status_code == 503, result.text
+    good = post(base, "unified-prediction", {**POINT, "lat": 27})
+    assert good.status_code == 200, good.text
+    assert good.json()["factors"]["rainfall_24h"]["value"] == 0
+    assert good.json()["factors"]["river_discharge"]["value"] == 0
+    assert good.json()["factors"]["elevation"]["value"] == 0
+    assert good.json()["factors"]["national_river_gauge"]["status"] == "MODEL_FORECAST"
+    assert good.json()["factors"]["nasa_satellite_precipitation"]["status"] == "UNAVAILABLE"
+    assert db.predictions.count_documents({}) == previous + 1
+
+
+def test_gauge_outage_stale_and_real_zero(stack):
+    base, _, _ = stack
+    for path in ("hydrology-station", "drone-recon"):
+        for lat in (26, 28):
+            response = requests.get(f"{base}/api/{path}", params={**POINT, "lat": lat}, timeout=10)
+            assert response.status_code == 503 and "hydrology" not in response.json()
+        response = requests.get(f"{base}/api/{path}", params={**POINT, "lat": 27}, timeout=10)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "partial"
+        assert body["hydrology"]["current_discharge_m3s"] == 0
+        assert body["hydrology"]["soil_moisture_m3m3"] is None
+        assert body["station"]["elevation_m"] is None
+        assert body["data_source"]["river_data_class"] == "MODEL_FORECAST"
+
+
+def test_forecast_and_mesh_outages(stack):
+    base, _, db = stack
+    latest = requests.get(base + "/api/global-prediction/latest", timeout=10)
+    assert latest.status_code == 404
+    polygon = {"type": "Feature", "properties": {}, "geometry": {
+        "type": "Polygon", "coordinates": [[[91, 26], [91.01, 26], [91.01, 26.01], [91, 26]]],
+    }}
+    forecast = post(base, "forecast-flood", {
+        "flood_polygons": [polygon], "bbox": [90.99, 25.99, 91.02, 26.02], "horizons": [6],
+    })
+    assert forecast.status_code == 503 and forecast.json()["forecasts"] == {}
+    scan = post(base, "global-prediction", {})
+    assert scan.status_code == 503, scan.text
+    assert scan.json()["summary"]["grid_cells_unavailable"] > 0
+    assert scan.json()["summary"]["global_average_risk_score"] is None
+    assert db.global_mesh_alert_candidates.count_documents({}) == 0
+
+
+def candidate(candidate_id, **updates):
+    issue = datetime.now(timezone.utc) - timedelta(hours=1)
+    times = {
+        key: {"is_valid_for_operations": True, "timestamp_basis": "provider_issue_time", "timestamps": {
+            "observation_time": issue.isoformat(), "forecast_issue_time": issue.isoformat(),
+        }}
+        for key in ("ecmwf_observation", "ecmwf_forecast", "glofas_discharge", "glofas_forecast")
+    }
+    return {
+        "candidate_id": candidate_id, "cell_id": candidate_id, "status": "PENDING",
+        "trust_flag": True, "data_available": True, "model_status": "trained", "missing_factors": [],
+        "epistemic_std": 0.10, "freshness": times, "issue_timestamp_utc": issue.isoformat(),
+        "target_valid_time_utc": (issue + timedelta(hours=24)).isoformat(),
+        "predicted_flood_probability": 0.753, "risk_tier": "IMMINENT", "severity": "CRITICAL",
+        "probability_source": "validated_flood_onset_forecast", "risk_tier_source": "onset_probability",
+        "lat": 0, "lon": 91, "region_name": "River & <Valley>", "basin": "North & South",
+        **updates,
+    }
+
+
+def test_alert_authorization_approval_and_cap(stack):
+    base, closed_base, db = stack
+    col = db.global_mesh_alert_candidates
+    col.delete_many({})
+    expired = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    stale_evidence = candidate("stale")["freshness"]
+    stale_evidence["glofas_discharge"]["timestamps"]["observation_time"] = (
+        datetime.now(timezone.utc) - timedelta(hours=49)
+    ).isoformat()
+    proxy_evidence = candidate("proxy-time")["freshness"]
+    proxy_evidence["glofas_forecast"]["timestamp_basis"] = "provider_valid_time_proxy"
+    weather_evidence = candidate("stale-weather")["freshness"]
+    weather_evidence["ecmwf_forecast"]["thresholds"] = {"extended_hours": 12}
+    weather_evidence["ecmwf_forecast"]["timestamps"]["forecast_issue_time"] = (
+        datetime.now(timezone.utc) - timedelta(hours=13)
+    ).isoformat()
+    col.insert_many([
+        candidate("ready"), candidate("ready-2"), candidate("race"),
+        candidate("untrusted", trust_flag=False), candidate("missing", data_available=False),
+        candidate("expired", target_valid_time_utc=expired), candidate("stale", freshness=stale_evidence),
+        candidate("proxy-score", probability_source=None, risk_tier_source="physical_risk_index"),
+        candidate("proxy-time", freshness=proxy_evidence), candidate("stale-weather", freshness=weather_evidence),
+        candidate("legacy-approved", status="APPROVED"),
+    ])
+
+    def decide(candidate_id, action, headers=AUTH):
+        return post(base, "alert/decide", {"candidate_id": candidate_id, "action": action}, headers=headers)
+
+    assert requests.get(base + "/api/alert/candidates", timeout=10).status_code == 401
+    listed = requests.get(base + "/api/alert/candidates", headers=AUTH, timeout=10).json()["candidates"]
+    proxy = next(row for row in listed if row["candidate_id"] == "proxy-score")
+    assert proxy["predicted_flood_probability"] is None
+    assert "review only" in proxy["approval_block"]
+    assert post(closed_base, "alert/cap/export", {}, headers=AUTH).status_code == 503
+    assert decide("ready", "APPROVE", {}).status_code == 401
+    assert decide("ready", "APPROVE", {"Authorization": "Bearer " + "b" * 32}).status_code == 401
+    assert post(base, "alert/cap/export", {}, headers={}).status_code == 401
+    assert decide("untrusted", ["APPROVE"]).status_code == 400
+    for blocked in ("untrusted", "missing", "expired", "stale", "proxy-score", "proxy-time", "stale-weather"):
+        assert decide(blocked, "APPROVE").status_code == 409
+    assert decide("untrusted", "REJECT").json()["action"] == "REJECTED"
+    assert decide("untrusted", "APPROVE").status_code == 409
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(lambda _: decide("race", "APPROVE").status_code, range(2))) == [200, 409]
+    for ready in ("ready", "ready-2"):
+        assert decide(ready, "APPROVE").json()["action"] == "APPROVED"
+    assert col.find_one({"candidate_id": "ready"})["decision_history"][0]["operator_id"] == "exercise-reviewer"
+    assert decide("ready", "APPROVE").status_code == 409
+    assert post(base, "alert/cap/export", {"candidate_ids": ["ready", "untrusted"]}, headers=AUTH).status_code == 409
+    assert post(base, "alert/cap/export", {"candidate_ids": ["legacy-approved"]}, headers=AUTH).status_code == 409
+
+    exported = post(base, "alert/cap/export", {"candidate_ids": ["ready", "ready-2"]}, headers=AUTH)
+    assert exported.status_code == 200, exported.text
+    assert exported.json()["count"] == 2
+    xml = exported.json()["cap_xml"]
+    root = ElementTree.fromstring(xml)
+    assert root.findtext("cap:status", namespaces=CAP) == "Exercise"
+    assert root.findtext("cap:scope", namespaces=CAP) == "Restricted"
+    assert root.findtext("cap:restriction", namespaces=CAP)
+    assert root.findtext("cap:sent", namespaces=CAP).endswith("-00:00")
+    infos = root.findall("cap:info", CAP)
+    assert len(infos) == 1
+    info = infos[0]
+    assert info.find("cap:info", CAP) is None
+    assert len(info.findall("cap:area", CAP)) == 2
+    assert info.findtext("cap:severity", namespaces=CAP) == "Extreme"
+    assert info.findtext("cap:certainty", namespaces=CAP) == "Likely"
+    assert "River & <Valley>" in info.findtext("cap:description", namespaces=CAP)
+    assert "75.3%" in info.findtext("cap:description", namespaces=CAP)
+    if os.getenv("CAP_SCHEMA_PATH"):
+        from lxml import etree
+
+        schema = etree.XMLSchema(etree.parse(os.environ["CAP_SCHEMA_PATH"]))
+        schema.assertValid(etree.fromstring(xml.encode("utf-8")))
+    assert decide("ready", "CANCEL").json()["action"] == "CANCELLED"
+    assert post(base, "alert/cap/export", {"candidate_ids": ["ready"]}, headers=AUTH).status_code == 409
+    col.update_one({"candidate_id": "ready-2"}, {"$set": {"target_valid_time_utc": expired}})
+    assert post(base, "alert/cap/export", {"candidate_ids": ["ready-2"]}, headers=AUTH).status_code == 409
+
+
+def test_verification_requires_mature_window_and_independent_observation(stack):
+    base, _, db = stack
+    now = datetime.now(timezone.utc)
+    issue = now - timedelta(hours=8)
+    end = now - timedelta(hours=2)
+    col = db.forecast_verifications
+    col.insert_one({"region_id": "legacy", "verification_status": "HIT"})
+    empty = requests.get(base + "/api/global-prediction/verification-metrics", timeout=10).json()
+    assert empty["critical_success_index"] is None and empty["hit_rate"] is None
+    for region in ("future", "external-alert", "timely-gauge", "out-of-window"):
+        col.insert_one({
+            "region_id": region,
+            "forecast_timestamp": issue,
+            "target_horizon_time": now + timedelta(hours=2) if region == "future" else end,
+            "verification_status": "PENDING",
+            "predicted": {"risk_score": 60},
+        })
+    db.global_predictions.insert_one({"timestamp": now, "geojson": {"features": [
+        {"properties": {"id": "external-alert", "gdacs_alert": {"alertlevel": "RED"}}},
+        {"properties": {"id": "timely-gauge", "in_situ_gauge_flood": True,
+                        "in_situ_gauge_observed_at_utc": (end - timedelta(minutes=30)).isoformat()}},
+        {"properties": {"id": "out-of-window", "in_situ_gauge_flood": True,
+                        "in_situ_gauge_observed_at_utc": now.isoformat()}},
+    ]}})
+    result = post(base, "global-prediction/verify", {})
+    assert result.status_code == 200, result.text
+    records = {row["region_id"]: row["verification_status"] for row in col.find({})}
+    assert records["future"] == "PENDING"
+    assert records["external-alert"] == records["out-of-window"] == "DATA_UNAVAILABLE"
+    assert records["timely-gauge"] == "HIT"
+    assert result.json()["metrics"]["total_evaluated"] == 1
+
+
+def test_candidate_builders_do_not_substitute_a_risk_index_for_probability(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO / "disaster-ai-api"))
+    from global_mesh.alerting.alert_candidates import build_alert_candidates, build_candidates_from_region_records
+    from global_mesh.data_ingestion import _valid_time_freshness
+
+    state = candidate("test-cell", peak_risk_score=74.5, flood_occurrence_probability=0.097,
+                      gru_susceptibility_score=0.097, probability_source=None)
+    issue = datetime.now(timezone.utc).isoformat()
+    validation = {"model_trained": True, "model_validated": True, "model_auc": 0.89}
+
+    def build_both(region):
+        result = {"timestamp": issue, "top_emerging_regions": [region]}
+        return [
+            build_alert_candidates(result, **validation)[0],
+            build_candidates_from_region_records([region], **validation)[0],
+        ]
+
+    for material in build_both(state):
+        assert material["risk_tier"] == "WARNING"
+        assert material["risk_tier_source"] == "physical_risk_index"
+        assert material["predicted_flood_probability"] is None
+        assert material["peak_risk_score"] == 74.5
+        assert material["gru_susceptibility_score"] == 0.097
+        assert not material["trust_flag"]
+
+    trusted = {**state, "probability_source": "validated_flood_onset_forecast",
+               "flood_occurrence_probability": 0.753}
+    for material in build_both(trusted):
+        assert material["predicted_flood_probability"] == 0.753
+        assert material["trust_flag"]
+    trusted["freshness"]["glofas_forecast"] = _valid_time_freshness(
+        "glofas_forecast", issue, datetime.now(timezone.utc)
+    )
+    assert trusted["freshness"]["glofas_forecast"]["timestamps"]["forecast_issue_time"] is None
+    assert all(not material["trust_flag"] for material in build_both(trusted))

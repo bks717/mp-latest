@@ -256,8 +256,8 @@ class GlobalPredictionEngine:
         forecast_rain_24h = obs.fcst_precip_24h_mm or 0.0
         forecast_rain_72h = obs.fcst_precip_72h_mm or 0.0
         river_q = obs.obs_river_discharge_m3s or 0.0
-        discharge_ratio = obs.obs_discharge_ratio or 1.0
-        soil_m = obs.obs_soil_moisture_root or obs.obs_soil_moisture_surface or 0.30
+        discharge_ratio = obs.obs_discharge_ratio
+        soil_m = obs.obs_soil_moisture_root
         elev = obs.obs_elevation_m or 0.0
 
         # Exceedance probabilities vs GloFAS-derived thresholds
@@ -394,7 +394,10 @@ class GlobalPredictionEngine:
             "discharge_exceedance_p_q2": p_q2,
             "discharge_exceedance_p_q5": p_q5,
             "discharge_exceedance_p_q20": p_q20,
-            "flood_occurrence_probability": round(p_flood, 3),
+            # The deployed checkpoint was evaluated on historical flood locations.
+            # It does not predict the onset of a flood in this forecast window.
+            "flood_occurrence_probability": None,
+            "gru_susceptibility_score": rs.flood_probability,
             "severity": sev,
             "risk_trend": trend,
             "is_emerging": bool(is_emerging),
@@ -423,7 +426,7 @@ class GlobalPredictionEngine:
             "estimated_exposed_pop": exposed_pop,
             "recommended_action": self._recommended_action(sev),
             "data_provenance": {
-                "antecedent_rainfall": "OBSERVATION (ECMWF IFS via Open-Meteo)"
+                "antecedent_rainfall": "MODEL_ANALYSIS (ECMWF IFS via Open-Meteo)"
                 if obs.obs_precip_72h_mm is not None else "UNAVAILABLE",
                 "forecast_rainfall": "FORECAST (ECMWF IFS via Open-Meteo)"
                 if obs.fcst_precip_72h_mm is not None else "UNAVAILABLE",
@@ -442,6 +445,7 @@ class GlobalPredictionEngine:
             "confidence_interval": list(rs.confidence_interval) if rs.confidence_interval else None,
             "data_available": bool(obs.data_available),
             "missing_factors": list(obs.missing_factors),
+            "freshness": obs.freshness,
             # Historical verified flood label (DFO)
             "historical_flood_label": hist_label,
             "historical_flood_event": hist_event_id,
@@ -475,6 +479,7 @@ class GlobalPredictionEngine:
                 "discharge_exceedance_p_q5": r["discharge_exceedance_p_q5"],
                 "discharge_exceedance_p_q20": r["discharge_exceedance_p_q20"],
                 "flood_occurrence_probability": r["flood_occurrence_probability"],
+                "gru_susceptibility_score": r["gru_susceptibility_score"],
                 "severity": r["severity"],
                 "risk_trend": r["risk_trend"],
                 "is_emerging": r["is_emerging"],
@@ -491,6 +496,9 @@ class GlobalPredictionEngine:
                 "recommended_action": r["recommended_action"],
                 "circle_color": r["circle_color"],
                 "data_provenance": r["data_provenance"],
+                "data_available": r["data_available"],
+                "missing_factors": r["missing_factors"],
+                "freshness": r["freshness"],
                 "model_status": r.get("model_status"),
                 "epistemic_std": r.get("epistemic_std"),
                 "confidence_interval": r.get("confidence_interval"),
@@ -589,6 +597,17 @@ class GlobalPredictionEngine:
         active_cells = 0
 
         for cell, obs in zip(candidate_cells, observations):
+            required_inputs = (
+                obs.obs_precip_72h_mm, obs.fcst_precip_72h_mm, obs.obs_river_discharge_m3s,
+                obs.obs_discharge_ratio, obs.obs_soil_moisture_root, obs.obs_elevation_m,
+            )
+            if not obs.data_available or obs.missing_factors or not all(
+                value is not None and math.isfinite(value) for value in required_inputs
+            ) or not all(
+                obs.freshness.get(source, {}).get("is_valid_for_operations") is True
+                for source in ("ecmwf_observation", "ecmwf_forecast", "glofas_discharge", "glofas_forecast")
+            ):
+                continue
             try:
                 # Score (GRU probability + explainable risk score)
                 rs = self.risk_scorer.score_cell(obs)
@@ -596,8 +615,7 @@ class GlobalPredictionEngine:
                 logger.warning("Scoring failed for cell %s: %s", cell.cell_id, exc)
                 continue
 
-            if obs.data_available:
-                active_cells += 1
+            active_cells += 1
 
             region = self._build_region(cell, obs, rs, gdacs_events)
             evaluated.append(region)
@@ -620,7 +638,7 @@ class GlobalPredictionEngine:
             key=lambda r: (
                 1 if r.get("is_emerging") else 0,
                 r.get("peak_risk_score", r.get("flood_risk_score", 0)),
-                r.get("flood_occurrence_probability", 0),
+                r.get("gru_susceptibility_score") or 0,
                 r.get("forecast_rain_72h_mm", 0),
             ),
             reverse=True,
@@ -634,11 +652,13 @@ class GlobalPredictionEngine:
         geojson_features = [self._geojson_feature(r) for r in evaluated]
 
         avg_global_risk = round(
-            sum(r["flood_risk_score"] for r in evaluated) / max(1, len(evaluated)), 1
-        )
+            sum(r["flood_risk_score"] for r in evaluated) / len(evaluated), 1
+        ) if evaluated else None
 
+        now_iso = datetime.now(timezone.utc).isoformat()
         result = {
-            "status": "success",
+            "status": "unavailable" if not evaluated else "partial" if active_cells < len(candidate_cells) else "success",
+            "error": "No scanned cells had the required current weather and discharge data." if not evaluated else None,
             "timestamp": now_iso,
             "scan_id": scan_id,
             "summary": {
@@ -651,14 +671,15 @@ class GlobalPredictionEngine:
                 "global_average_risk_score": avg_global_risk,
                 "gdacs_live_events_linked": len(gdacs_events),
                 "grid_cells_active": active_cells,
-                "grid_cells_unavailable": len(evaluated) - active_cells,
-                "ai_streamflow_engine": "Global Mesh GRU Flood-Risk Model "
+                "grid_cells_unavailable": len(candidate_cells) - active_cells,
+                "ai_streamflow_engine": "Global Mesh GRU susceptibility model "
                 + ("(trained)" if self.model_loaded else "(untrained — physics-only fallback)"),
             },
             "top_emerging_regions": top_emerging,
             "global_forecast_trajectory": global_timeline,
             "geojson": {"type": "FeatureCollection", "features": geojson_features},
             "metadata": {
+                "onset_forecast_status": "unvalidated_model_target",
                 "coverage": "Global geographical grid 0.25 deg, 60S-60N (cell-by-cell; no fixed hotspots)",
                 "meteorological_forcing": "ECMWF IFS via Open-Meteo (observed 14d + forecast 72h)",
                 "hydrology": "Copernicus GloFAS 4.0 via Open-Meteo Flood API (discharge + climatology)",
@@ -666,11 +687,11 @@ class GlobalPredictionEngine:
                 "disaster_alerts": "UN/EC GDACS live satellite flood alerts",
                 "historical_flood_labels": "Dartmouth Flood Observatory (DFO) Global Active Archive "
                 "(verified historical flood events, 1985-2010)",
-                "deep_learning_model": "Global Mesh GRU spatiotemporal flood-risk model "
-                + ("(trained, MC-dropout uncertainty)" if self.model_loaded else "(untrained — physics-only fallback)"),
+                "deep_learning_model": "Global Mesh GRU susceptibility research model "
+                + ("(trained)" if self.model_loaded else "(untrained — physics-only fallback)"),
                 "risk_scoring": "Explainable composite (rainfall, discharge, soil, terrain, GDACS); "
                 "no arbitrary weights; factors re-normalized when data missing",
-                "uncertainty": "MC-dropout epistemic uncertainty + 95% confidence interval",
+                "uncertainty": "MC-dropout uncertainty for the GRU susceptibility score",
                 "data_policy": "Missing/unavailable data is reported as data_unavailable — never interpreted as safe.",
             },
         }
@@ -739,7 +760,7 @@ class GlobalPredictionEngine:
                     for doc in alert_docs:
                         alert_col.update_one(
                             {"candidate_id": doc["candidate_id"]},
-                            {"$set": doc},
+                            {"$setOnInsert": doc},
                             upsert=True,
                         )
             except Exception as exc:

@@ -4714,5 +4714,6 @@
     "auc_improvement_over_climatology": 0.3952
   },
   "deployed": true,
-  "deploy_reason": "Model AUC=0.895 > climatology AUC=0.500 (improvement=0.395). Deployed for operational risk scoring as calibrated probability input."
+  "deploy_reason": "Served as a research susceptibility score. The archived spatial proxy evaluation does not validate a timed flood-onset forecast.",
+  "alert_validation": "NOT_VALIDATED_FOR_FLOOD_ONSET"
 }
