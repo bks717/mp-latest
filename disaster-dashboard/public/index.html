@@ -1401,6 +1401,31 @@
             margin-top: 4px;
             line-height: 1.4;
         }
+        #global-section .mesh-controls, #global-section .mesh-modes { display:flex; gap:6px; flex-wrap:wrap; margin:8px 0; }
+        #global-section .mesh-controls > :first-child { flex:1; }
+        #global-section .mesh-card, .mesh-dialog .mesh-card { background:var(--surface,#131c2c); border:1px solid var(--border); padding:12px; border-radius:8px; margin:10px 0; }
+        #global-section .mesh-modes [aria-pressed=true] { color:#d6f5ff; border-color:#38bdf8; background:#14384d; }
+        #global-section .mesh-modes button { flex:1; justify-content:center; padding-inline:6px; }
+        #global-section select { color:#dbeafe; background:#101827; border:1px solid #334155; border-radius:4px; padding:6px; }
+        #global-section .mesh-select select { margin-inline-start:8px; }
+        #global-section .mesh-outlook { display:grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap:6px; margin:6px 0; }
+        #global-section .mesh-outlook button { display:grid; gap:4px; border:1px solid #334155; padding:6px; text-align:left; border-radius:5px; background:#111827; color:#dbeafe; cursor:pointer; }
+        #global-section .mesh-outlook button[aria-pressed=true] { border-color:#38bdf8; }
+        #global-section .mesh-outlook meter { width:100%; height:8px; accent-color:#38bdf8; }
+        #global-section .mesh-list-heading, #global-section .mesh-region-head { display:flex; justify-content:space-between; align-items:baseline; gap:8px; }
+        #global-section .mesh-list { max-height:390px; overflow:auto; margin-bottom:12px; }
+        #global-section .mesh-region { display:grid; gap:6px; border:1px solid var(--border); border-inline-start:3px solid var(--mesh-color); border-radius:5px; padding:9px; margin-bottom:6px; background:#111827; }
+        #global-section .mesh-region .hint, #global-section .mesh-card .hint { margin:4px 0; }
+        .mesh-dialog { color:#e2e8f0; background:#0f172a; border:1px solid #334155; border-radius:8px; width:min(92vw,620px); max-height:85vh; padding:18px; }
+        .mesh-dialog::backdrop { background:#030712bf; }
+        .mesh-dialog .mesh-dialog-header { display:flex; justify-content:space-between; align-items:start; gap:12px; }
+        .mesh-dialog h2, .mesh-dialog h3 { margin:0; }
+        .mesh-dialog dl { margin:6px 0; display:grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap:6px 12px; }
+        .mesh-dialog dd { margin:0; overflow-wrap:anywhere; }
+        .mesh-dialog dt { color:#aab8cc; }
+        .mesh-popup { display:grid; gap:5px; }
+        .mesh-popup button { justify-self:start; }
+        body:has(#global-section.active) #flood-legend-section { display:none; }
     </style>
     <link rel="stylesheet" href="/agency-ops.css">
 </head>
@@ -1535,88 +1560,49 @@
 
             <!-- ── Global Prediction Section ── -->
             <section id="global-section" class="panel-section">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                    <div class="section-label" style="margin:0;">🌍 Global Flood Disaster Prediction</div>
-                    <span style="font-size:10px; font-weight:700; color:#2dd4bf; background:rgba(45,212,191,0.12); padding:2px 7px; border-radius:12px; border:1px solid rgba(45,212,191,0.3);">AUTONOMOUS PLANETARY MESH</span>
-                </div>
-                <p class="hint" style="margin-bottom:12px;">
-                    Continuous planetary-scale data fusion across 77+ continental river basins & real-time UN/EC GDACS flood alerts. Forecasts weather surges and river discharge stages up to 72 hours ahead to detect emerging flood threats before they strike.
-                </p>
-
-                <!-- Global Summary KPI Cards -->
+                <h2 class="section-label">Global Mesh</h2>
+                <p class="hint">Screen sampled locations for flood risk, inspect the evidence, and open Predict for a local assessment.</p>
                 <div class="global-kpi-grid">
-                    <div class="global-kpi-card">
-                        <div class="global-kpi-title">Global Mean Risk</div>
-                        <div class="global-kpi-val" id="global-avg-risk" style="color:#0284c7;">-- / 100</div>
-                    </div>
-                    <div class="global-kpi-card">
-                        <div class="global-kpi-title">Emerging Threats</div>
-                        <div class="global-kpi-val" id="global-emerging-count" style="color:#ef4444;">--</div>
-                    </div>
-                    <div class="global-kpi-card">
-                        <div class="global-kpi-title">Critical / High Zones</div>
-                        <div class="global-kpi-val" id="global-critical-count" style="color:#f97316;">--</div>
-                    </div>
-                    <div class="global-kpi-card">
-                        <div class="global-kpi-title">Live GDACS Events</div>
-                        <div class="global-kpi-val" id="global-gdacs-count" style="color:#f59e0b;">--</div>
-                    </div>
+                    <div class="global-kpi-card"><div class="global-kpi-title">Cells screened</div><div class="global-kpi-val" id="global-coverage">—</div></div>
+                    <div class="global-kpi-card"><div class="global-kpi-title">Mean screening index</div><div class="global-kpi-val" id="global-avg-risk">—</div></div>
+                    <div class="global-kpi-card"><div class="global-kpi-title">High / critical now</div><div class="global-kpi-val" id="global-critical-count">—</div></div>
+                    <div class="global-kpi-card"><div class="global-kpi-title">Reported GDACS events</div><div class="global-kpi-val" id="global-gdacs-count">—</div></div>
                 </div>
-
-                <!-- Action Controls -->
-                <div style="display:flex; gap:6px; margin-bottom:12px;">
-                    <button id="runGlobalScanBtn" class="btn btn-primary" style="flex:1; padding:8px 12px; font-size:11.5px; font-weight:600; background:#0284c7; border:1px solid #0369a1; border-radius:4px; box-shadow:none;" onclick="executeGlobalScan()">
-                        🔄 Run Global Scan
-                    </button>
-                    <button class="btn btn-secondary" style="padding:8px 12px; font-size:11.5px; border-radius:4px;" onclick="initGlobalPredictionWorkspace()" title="Reset Global Map View">
-                        🌐 Reset View
-                    </button>
+                <div class="mesh-controls">
+                    <button id="runGlobalScanBtn" class="btn btn-primary" onclick="executeGlobalScan()">Run Global Scan</button>
+                    <button class="btn btn-secondary" onclick="resetGlobalMapView()">Reset View</button>
                 </div>
-
-                <!-- Global Loader & Status -->
-                <div class="loader" id="global-loader" style="display:none; margin-bottom:10px;">
-                    <div class="spinner"></div>
-                    <div class="loader-text" id="global-loader-text">Batch querying ECMWF IFS & GloFAS across 77+ planetary basins...</div>
-                </div>
-                <div class="status-box" id="global-status" style="margin-bottom:14px; font-size:11px;">
-                    Ready. Data automatically pulled from MongoDB global history or live scan.
-                </div>
-
-                <!-- Global 72-Hour Risk Trajectory Chart -->
-                <div style="background:#111827; border:1px solid #1f2937; border-radius:4px; padding:10px; margin-bottom:12px;">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                        <span style="font-size:10px; font-weight:600; color:#94a3b8; text-transform:uppercase; letter-spacing:0.5px;">📈 Planetary 72-Hour Risk Forecast</span>
-                        <span style="font-size:9.5px; color:#0284c7; font-weight:600;">ECMWF IFS Multi-Horizon</span>
+                <div class="loader" id="global-loader" style="display:none;"><div class="spinner"></div><div class="loader-text" id="global-loader-text"></div></div>
+                <div class="status-box" id="global-status" role="status">Run a scan to screen locations.</div>
+                <p class="hint" id="global-coverage-note" hidden></p>
+                <div class="mesh-card">
+                    <h3 class="section-label">Explore the scan</h3>
+                    <div class="mesh-modes" role="group" aria-label="Map layer">
+                        <button type="button" class="btn btn-secondary" data-mesh-mode="risk" aria-pressed="true" onclick="setGlobalMapMode('risk')">Risk index</button>
+                        <button type="button" class="btn btn-secondary" data-mesh-mode="rain" aria-pressed="false" onclick="setGlobalMapMode('rain')">Forecast rain</button>
+                        <button type="button" class="btn btn-secondary" data-mesh-mode="coverage" aria-pressed="false" onclick="setGlobalMapMode('coverage')">Data coverage</button>
                     </div>
-                    <div style="height:140px; width:100%;">
-                        <canvas id="globalTrajectoryChart"></canvas>
-                    </div>
+                    <label class="mesh-select" id="global-rain-control" hidden>Rain accumulation
+                        <select id="global-rain-horizon" onchange="updateGlobalExplorer()"><option value="24">T+24h</option><option value="48">T+48h</option><option value="72" selected>T+72h</option></select>
+                    </label>
+                    <p id="global-map-key" class="hint"></p>
+                    <h3 class="section-label">Rain outlook · ECMWF IFS</h3>
+                    <div id="global-rain-outlook" class="mesh-outlook"></div>
+                    <p id="global-rain-cohort" class="hint"></p>
                 </div>
-
-                <!-- Top Emerging Risk Regions Leaderboard Header & Filters -->
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                    <div class="section-label" style="margin:0;">🚨 Top Emerging Risk Regions</div>
-                    <div style="display:flex; gap:4px;">
-                        <select id="global-continent-filter" onchange="filterGlobalRegions()" style="background:#111827; color:#cbd5e1; border:1px solid #334155; border-radius:3px; font-size:10px; padding:3px 6px;">
-                            <option value="ALL">All Continents</option>
-                            <option value="Asia">Asia</option>
-                            <option value="Europe">Europe</option>
-                            <option value="Americas">Americas</option>
-                            <option value="Africa">Africa</option>
-                            <option value="Oceania">Oceania</option>
-                        </select>
-                        <select id="global-severity-filter" onchange="filterGlobalRegions()" style="background:#111827; color:#cbd5e1; border:1px solid #334155; border-radius:3px; font-size:10px; padding:3px 6px;">
-                            <option value="ALL">All Severities</option>
-                            <option value="EMERGING">Emerging Only</option>
-                            <option value="HIGH_CRITICAL">High / Critical</option>
-                        </select>
-                    </div>
+                <div class="mesh-list-heading">
+                    <h3 class="section-label">Screened locations</h3>
+                    <span id="global-list-count" class="hint"></span>
                 </div>
-
-                <!-- Top Emerging Regions Cards Container -->
-                <div id="global-regions-list" style="display:flex; flex-direction:column; gap:6px; max-height:420px; overflow-y:auto; padding-right:2px; margin-bottom:14px;">
-                    <div style="text-align:center; padding:20px; color:#94a3b8; font-size:12px;">Loading global risk evaluation...</div>
+                <div class="mesh-controls">
+                    <select id="global-continent-filter" aria-label="Continent" onchange="updateGlobalExplorer()">
+                        <option value="ALL">All continents</option><option>Asia</option><option>Europe</option><option>Americas</option><option>Africa</option><option>Oceania</option>
+                    </select>
+                    <select id="global-severity-filter" aria-label="Risk filter" onchange="updateGlobalExplorer()">
+                        <option value="ALL">All screened</option><option value="EMERGING">Rising signal</option><option value="HIGH_CRITICAL">High / critical now</option>
+                    </select>
                 </div>
+                <div id="global-regions-list" class="mesh-list"></div>
 
                 <!-- Closed-Loop Forecast Verification Audit Scorecard (Operational Sample) -->
                 <div style="border-top:1px solid var(--border); padding-top:12px; margin-top:8px;">
@@ -2566,6 +2552,7 @@ function switchTab(id) {
     }
     
     if (id === 'global')   { if(typeof initGlobalPredictionWorkspace === 'function') initGlobalPredictionWorkspace(); }
+    else if (typeof clearGlobalLayers === 'function') clearGlobalLayers();
     if (id === 'predict')  { if(typeof initPredictLayers === 'function') initPredictLayers(); }
     if (id === 'forecast' && forecastData && currentTimelineScan() !== forecastInput) {
         resetForecastDisplay();
@@ -5348,122 +5335,14 @@ try {
     </div>
 </div>
 
-<!-- Global Regional Hydro-Meteorological Drilldown Modal -->
-<div class="modal-overlay" id="global-region-modal" style="display:none; position:fixed; top:0; left:0; width:100vw; height:100vh; background:rgba(0,0,0,0.75); backdrop-filter:blur(4px); z-index:9999; align-items:center; justify-content:center;">
-    <div class="modal-box" style="background:#0f172a; border:1px solid #334155; border-radius:6px; max-width:740px; width:94%; max-height:90vh; display:flex; flex-direction:column; box-shadow:0 12px 32px rgba(0,0,0,0.6);">
-        <div class="modal-header" style="display:flex; justify-content:space-between; align-items:flex-start; padding:14px 18px; border-bottom:1px solid #1e293b;">
-            <div>
-                <div style="display:flex; align-items:center; gap:8px;">
-                    <h3 id="gmodal-title" style="margin:0; font-size:16px; font-weight:700; color:#f1f5f9;">Basin Details</h3>
-                    <span id="gmodal-badge" style="border:1px solid #334155; color:#cbd5e1; background:#1e293b; padding:2px 7px; border-radius:3px; font-size:10px; font-weight:700;">NORMAL</span>
-                    <span id="gmodal-typology-badge" style="background:#1e293b; border:1px solid #334155; color:#cbd5e1; padding:2px 7px; border-radius:3px; font-size:10px; font-weight:600;">🌊 FLUVIAL</span>
-                </div>
-                <div id="gmodal-basin" style="font-size:11.5px; color:#94a3b8; margin-top:2px;">Continental Catchment Reach</div>
-            </div>
-            <button onclick="closeRegionDrilldown()" style="background:transparent; border:none; color:#94a3b8; font-size:20px; cursor:pointer; padding:2px 6px; border-radius:3px;">✕</button>
-        </div>
-        <div class="modal-body" style="padding:16px 18px; overflow-y:auto; flex:1;">
-            <!-- Separated Metrics Banner -->
-            <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; background:#111827; border:1px solid #1f2937; border-radius:4px; padding:10px; margin-bottom:12px;">
-                <div>
-                    <div style="font-size:9px; text-transform:uppercase; color:#94a3b8; font-weight:600;">1. FLOOD RISK SCORE</div>
-                    <div id="gmodal-current-score" style="font-size:17px; font-weight:700; font-family:'JetBrains Mono'; margin-top:2px;">0.0 / 100</div>
-                    <div style="font-size:9.5px; color:#cbd5e1;">Peak: <b id="gmodal-peak-score" style="color:#ef4444;">0.0</b> <span id="gmodal-peak-timing" style="color:#94a3b8;">(T+--h)</span></div>
-                </div>
-                <div>
-                    <div style="font-size:9px; text-transform:uppercase; color:#94a3b8; font-weight:600;">2. DISCHARGE EXCEEDANCE</div>
-                    <div id="gmodal-exceedance-p" style="font-size:15px; font-weight:700; font-family:'JetBrains Mono'; color:#cbd5e1; margin-top:2px;">P(Q&gt;Q2): 0%</div>
-                    <div id="gmodal-exceedance-sub" style="font-size:9.5px; color:#94a3b8;">P(Q&gt;Q5): 0% · P(Q&gt;Q20): 0%</div>
-                </div>
-                <div>
-                    <div style="font-size:9px; text-transform:uppercase; color:#94a3b8; font-weight:600;">3. CALIBRATED OCCURRENCE</div>
-                    <div id="gmodal-flood-prob" style="font-size:16px; font-weight:700; font-family:'JetBrains Mono'; color:#cbd5e1; margin-top:2px;">P(Flood): Unavailable</div>
-                    <div id="gmodal-trend" style="font-size:9.5px; font-weight:600; color:#94a3b8; margin-top:2px;">TREND: STABLE</div>
-                </div>
-            </div>
-
-            <!-- Flood Typology Classification Banner -->
-            <div id="gmodal-typology-box" style="background:#111827; border:1px solid #1f2937; border-left:3px solid #0284c7; border-radius:4px; padding:9px 11px; margin-bottom:12px; font-size:11px;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:2px;">
-                    <b id="gmodal-typology-title" style="color:#f1f5f9;">🌊 Fluvial (Riverine Overbank Discharge)</b>
-                    <span style="font-size:9.5px; color:#94a3b8;">Physical Hydrodynamics</span>
-                </div>
-                <div id="gmodal-typology-desc" style="color:#94a3b8; line-height:1.4;">Prolonged basin accumulation causing river discharge to exceed channel capacity.</div>
-            </div>
-
-            <!-- Topological Upstream-to-Downstream River Routing -->
-            <div style="background:#111827; border:1px solid #1f2937; border-radius:4px; padding:9px 11px; margin-bottom:12px; font-size:11px;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:3px;">
-                    <b style="color:#cbd5e1;">🌐 River Reach Kinematic Routing</b>
-                    <span style="font-size:9.5px; color:#64748b;">HydroBASINS Level 5/6</span>
-                </div>
-                <div id="gmodal-routing-info" style="color:#94a3b8; line-height:1.4;">No upstream pulse propagating. Local hydrometeorology governs.</div>
-            </div>
-
-            <!-- Environmental Telemetry Breakdown -->
-            <div style="font-size:10px; font-weight:600; text-transform:uppercase; color:#94a3b8; letter-spacing:0.5px; margin-bottom:5px;">🌊 Hydrometeorological Telemetry Ingestion</div>
-            <div style="display:grid; grid-template-columns: repeat(2, 1fr); gap:6px; margin-bottom:12px;">
-                <div style="background:#111827; padding:8px 10px; border-radius:4px; border:1px solid #1f2937;">
-                    <div style="font-size:11px; color:#94a3b8;">🌧️ Forecast 24h Rain: <b id="gmodal-rain-24h" style="color:#f1f5f9;">+0.0 mm</b></div>
-                    <div style="font-size:11px; color:#94a3b8; margin-top:2px;">🌧️ Forecast 72h Rain: <b id="gmodal-rain-72h" style="color:#f1f5f9;">+0.0 mm</b></div>
-                    <div style="font-size:9.5px; color:#64748b; margin-top:2px;">14d Antecedent API: <b id="gmodal-api-14" style="color:#94a3b8;">0 mm</b></div>
-                </div>
-                <div style="background:#111827; padding:8px 10px; border-radius:4px; border:1px solid #1f2937;">
-                    <div style="font-size:11px; color:#94a3b8;">🌊 River Discharge: <b id="gmodal-discharge" style="color:#f1f5f9;">0 m³/s</b></div>
-                    <div style="font-size:11px; color:#94a3b8; margin-top:2px;">📊 Discharge vs Baseline: <b id="gmodal-discharge-ratio" style="color:#f1f5f9;">1.0x</b></div>
-                    <div style="font-size:9.5px; color:#64748b; margin-top:2px;">GloFAS 4.0 Reanalysis</div>
-                </div>
-                <div style="background:#111827; padding:8px 10px; border-radius:4px; border:1px solid #1f2937;">
-                    <div style="font-size:11px; color:#94a3b8;">💧 Soil Saturation: <b id="gmodal-soil-moisture" style="color:#f1f5f9;">30%</b></div>
-                    <div style="font-size:9.5px; color:#64748b; margin-top:2px;">Multi-layer 0-27cm root zone</div>
-                </div>
-                <div style="background:#111827; padding:8px 10px; border-radius:4px; border:1px solid #1f2937;">
-                    <div style="font-size:11px; color:#94a3b8;">⛰️ Mean Elevation: <b id="gmodal-elev" style="color:#f1f5f9;">25 m</b></div>
-                    <div style="font-size:9.5px; color:#64748b; margin-top:2px;">Copernicus 30m Global DEM</div>
-                </div>
-            </div>
-
-            <!-- Spatial Impact & Population Exposure -->
-            <div style="display:grid; grid-template-columns: repeat(2, 1fr); gap:6px; margin-bottom:12px;">
-                <div style="background:#111827; border:1px solid #1f2937; padding:8px 10px; border-radius:4px;">
-                    <div style="font-size:9.5px; color:#94a3b8;">Estimated Inundation Extent:</div>
-                    <div id="gmodal-area" style="font-size:14px; font-weight:700; color:#f1f5f9; font-family:'JetBrains Mono'; margin-top:1px;">~0 km²</div>
-                </div>
-                <div style="background:#111827; border:1px solid #1f2937; padding:8px 10px; border-radius:4px;">
-                    <div style="font-size:9.5px; color:#94a3b8;">Estimated Population Exposure:</div>
-                    <div id="gmodal-pop" style="font-size:14px; font-weight:700; color:#ef4444; font-family:'JetBrains Mono'; margin-top:1px;">~0 people</div>
-                </div>
-            </div>
-
-            <div style="background:#111827; border:1px solid #1f2937; border-left:3px solid #0284c7; padding:8px 11px; border-radius:4px; margin-bottom:12px; font-size:11px;">
-                <b style="color:#f1f5f9;">Primary Risk Driver:</b>
-                <div id="gmodal-driver" style="color:#94a3b8; margin-top:2px;">Hydrometeorological baseline</div>
-            </div>
-
-            <!-- Strict Data Provenance Metadata Badges -->
-            <div style="font-size:10px; font-weight:600; text-transform:uppercase; color:#94a3b8; letter-spacing:0.5px; margin-bottom:5px;">📋 Strict Data Provenance Audit</div>
-            <div id="gmodal-provenance-list" style="display:flex; flex-wrap:wrap; gap:4px; margin-bottom:12px;">
-                <span class="chip" style="font-size:9px; background:#111827; border:1px solid #1f2937; color:#94a3b8; border-radius:3px;">Rain Past: REANALYSIS (ECMWF ERA5 14d)</span>
-                <span class="chip" style="font-size:9px; background:#111827; border:1px solid #1f2937; color:#94a3b8; border-radius:3px;">Rain Fwd: FORECAST (ECMWF IFS 9km)</span>
-                <span class="chip" style="font-size:9px; background:#111827; border:1px solid #1f2937; color:#94a3b8; border-radius:3px;">Discharge: MODELLED_REANALYSIS (GloFAS 4.0)</span>
-                <span class="chip" style="font-size:9px; background:#111827; border:1px solid #1f2937; color:#94a3b8; border-radius:3px;">Alerts: EXTERNAL_ALERT_EVIDENCE (UN/EC GDACS)</span>
-                <span class="chip" style="font-size:9px; background:#111827; border:1px solid #1f2937; color:#94a3b8; border-radius:3px;">Satellite: SATELLITE_DERIVED (Sentinel-1 SAR / GFDS)</span>
-                <span class="chip" style="font-size:9px; background:#111827; border:1px solid #1f2937; color:#94a3b8; border-radius:3px;">Topology: OBSERVED_GIS (HydroBASINS)</span>
-            </div>
-
-            <!-- Management Directive -->
-            <div style="background:#111827; border:1px solid #1f2937; border-left:3px solid #f59e0b; padding:8px 11px; border-radius:4px; margin-bottom:12px; font-size:11px;">
-                <b style="color:#f59e0b;">Operational Response Directive:</b>
-                <div id="gmodal-action" style="color:#cbd5e1; margin-top:2px;">Maintain satellite telemetry surveillance</div>
-            </div>
-
-            <!-- Bridge Button -->
-            <button id="gmodal-jump-btn" class="btn btn-primary" style="width:100%; padding:9px 12px; font-size:11.5px; font-weight:600; background:#0284c7; border:1px solid #0369a1; border-radius:4px; box-shadow:none;">
-                🔮 Launch Unified High-Resolution Local Prediction (OSM + SAR Deep Learning)
-            </button>
-        </div>
+<dialog id="global-region-modal" class="mesh-dialog" aria-labelledby="gmodal-title">
+    <div class="mesh-dialog-header">
+        <div><h2 id="gmodal-title"></h2><p id="gmodal-basin" class="hint"></p></div>
+        <form method="dialog"><button class="btn btn-secondary" aria-label="Close location details">Close</button></form>
     </div>
-</div>
+    <div id="gmodal-evidence"></div>
+    <button id="gmodal-jump-btn" class="btn btn-primary">Open local Predict</button>
+</dialog>
 
 </body>
 </html>

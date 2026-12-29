@@ -836,33 +836,30 @@ async def unified_prediction(request: UnifiedPredictionRequest, response: Respon
 # ─────────────────────────────────────────────
 # Endpoint 8: Autonomous Global Flood Prediction & Emerging Risk Detection
 # ─────────────────────────────────────────────
+_global_scan_task = None
+
+
 @app.post("/global-prediction")
 @app.post("/api/global-prediction")
 @app.post("/global-scan")
 @app.post("/api/global-scan")
-async def execute_global_prediction():
+async def execute_global_prediction(response: Response):
+    global _global_scan_task
     print("🌍 Executing Autonomous Global Flood Prediction across planetary catchment mesh...")
     try:
-        # Run in thread pool: global prediction does 80+ synchronous HTTP requests
-        # (ECMWF + GloFAS batch queries). Running synchronously would block the
-        # Uvicorn event loop → HTTP 500 timeout. asyncio.to_thread moves it to
-        # a worker thread while the loop stays responsive.
-        res = await asyncio.wait_for(
-            asyncio.to_thread(global_engine.run_global_prediction),
-            timeout=300.0  # 5-minute cap for full planetary scan (80+ basins × 2 APIs each)
-        )
-        return res
+        if _global_scan_task is None or _global_scan_task.done():
+            _global_scan_task = asyncio.create_task(asyncio.to_thread(global_engine.run_global_prediction))
+        result = await asyncio.wait_for(asyncio.shield(_global_scan_task), timeout=300)
+        if result["status"] == "unavailable":
+            response.status_code = 503
+        return result
     except asyncio.TimeoutError:
-        print("⏳ Global prediction timeout after 120s — returning partial cached result")
-        cached = global_engine.get_latest_cached_run()
-        if cached:
-            return {**cached, "status": "partial", "note": "Returned from cache due to timeout"}
-        return {"status": "error", "error": "Global scan timed out. Please retry."}
-    except Exception as e:
-        print(f"❌ Error in global-prediction: {e}")
-        import traceback
-        traceback.print_exc()
-        return {"status": "error", "error": str(e)}
+        response.status_code = 504
+        return {"status": "error", "error": "The scan is still waiting on upstream data. Retry to check its result."}
+    except Exception:
+        logger.exception("Global Mesh scan failed")
+        response.status_code = 503
+        return {"status": "error", "error": "The Global Mesh scan could not be completed."}
 
 @app.get("/global-prediction/latest")
 @app.get("/api/global-prediction/latest")

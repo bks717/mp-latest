@@ -253,6 +253,8 @@ async function saveGlobalPrediction(doc) {
             data_provenance: r.data_provenance
         })),
         global_forecast_trajectory: doc.global_forecast_trajectory || [],
+        rainfall_outlook: doc.rainfall_outlook || [],
+        coverage_gaps: doc.coverage_gaps || [],
         metadata: doc.metadata || {},
         geojson: doc.geojson || { type: 'FeatureCollection', features: [] }
     };

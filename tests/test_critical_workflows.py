@@ -583,7 +583,24 @@ def test_forecast_and_mesh_outages(stack):
     assert scan.status_code == 503, scan.text
     assert scan.json()["summary"]["grid_cells_unavailable"] > 0
     assert scan.json()["summary"]["global_average_risk_score"] is None
+    assert len(scan.json()["coverage_gaps"]) == scan.json()["summary"]["grid_cells_unavailable"]
+    assert scan.json()["rainfall_outlook"] == []
+    assert all(gap["reasons"] for gap in scan.json()["coverage_gaps"])
     assert db.global_mesh_alert_candidates.count_documents({}) == 0
+
+
+def test_mesh_rain_horizons_require_complete_hourly_data(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO / "disaster-ai-api"))
+    from global_mesh.data_ingestion import _forecast_rain_totals
+
+    start = datetime(2026, 5, 10, 6)
+    times = [(start + timedelta(hours=hour)).strftime("%Y-%m-%dT%H:%M") for hour in range(72)]
+    rain = [0.0] * 24 + [1.0] * 24 + [2.0] * 24
+    assert _forecast_rain_totals(times, rain, 0, start) == {24: 0.0, 48: 24.0, 72: 72.0}
+    rain[51] = None
+    assert _forecast_rain_totals(times, rain, 0, start) == {24: 0.0, 48: 24.0}
+    times[32] = times[31]
+    assert _forecast_rain_totals(times, rain, 0, start) == {24: 0.0}
 
 
 def test_impact_matrix_uses_matching_sar_and_checks_actual_overlaps(stack):

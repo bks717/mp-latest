@@ -91,6 +91,21 @@ _FRESH_DEM = "copernicus_dem"
 GRID_RES_DEG = 0.25
 
 
+def _forecast_rain_totals(times, precipitation, start, valid_start):
+    """Sum only contiguous, complete hourly provider values for each horizon."""
+    totals = {}
+    for hours in (24, 48, 72):
+        end = start + hours
+        values = precipitation[start:end]
+        expected = [(valid_start + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M") for i in range(hours)]
+        if times[start:end] != expected or len(values) != hours or not all(
+            isinstance(value, (float, int)) and math.isfinite(value) and value >= 0 for value in values
+        ):
+            break
+        totals[hours] = round(sum(values), 1)
+    return totals
+
+
 def _valid_time_freshness(source: str, valid_time: Optional[str], retrieval: datetime) -> dict:
     """Open-Meteo valid times inform scan coverage, but do not identify model runs."""
     result = get_freshness_validator().validate(
@@ -561,6 +576,7 @@ class CellObservation:
 
     # Forecast rainfall (ECMWF IFS, FORECAST)
     fcst_precip_24h_mm: Optional[float] = None
+    fcst_precip_48h_mm: Optional[float] = None
     fcst_precip_72h_mm: Optional[float] = None
 
     # Soil moisture (ECMWF HTESSEL, OBSERVATION / reanalysis)
@@ -763,11 +779,10 @@ class GlobalMeshDataIngestion:
                 obs.obs_cape_jkg = round(float(capes[cur_idx] or 0.0), 1)
 
             # Forecast rainfall
-            if len(precip) >= cur_idx + 72 and all(x is not None for x in precip[cur_idx:cur_idx + 72]):
-                fcst_24 = sum(float(x or 0.0) for x in precip[cur_idx:min(len(precip), cur_idx + 24)])
-                fcst_72 = sum(float(x or 0.0) for x in precip[cur_idx:min(len(precip), cur_idx + 72)])
-                obs.fcst_precip_24h_mm = round(fcst_24, 1)
-                obs.fcst_precip_72h_mm = round(fcst_72, 1)
+            totals = _forecast_rain_totals(times, precip, cur_idx, datetime.fromisoformat(now_utc_str))
+            obs.fcst_precip_24h_mm = totals.get(24)
+            obs.fcst_precip_48h_mm = totals.get(48)
+            obs.fcst_precip_72h_mm = totals.get(72)
 
             retrieval = datetime.now(timezone.utc)
             all_freshness[_FRESH_OBS] = self.freshness_validator.validate(
@@ -1044,11 +1059,10 @@ class GlobalMeshDataIngestion:
                 if capes and cur_idx < len(capes):
                     obs.obs_cape_jkg = round(float(capes[cur_idx] or 0.0), 1)
 
-                if len(precip) >= cur_idx + 72 and all(x is not None for x in precip[cur_idx:cur_idx + 72]):
-                    fcst_24 = sum(float(x or 0.0) for x in precip[cur_idx:min(len(precip), cur_idx + 24)])
-                    fcst_72 = sum(float(x or 0.0) for x in precip[cur_idx:min(len(precip), cur_idx + 72)])
-                    obs.fcst_precip_24h_mm = round(fcst_24, 1)
-                    obs.fcst_precip_72h_mm = round(fcst_72, 1)
+                totals = _forecast_rain_totals(times, precip, cur_idx, datetime.fromisoformat(now_utc_str))
+                obs.fcst_precip_24h_mm = totals.get(24)
+                obs.fcst_precip_48h_mm = totals.get(48)
+                obs.fcst_precip_72h_mm = totals.get(72)
 
                 retrieval = datetime.now(timezone.utc)
                 all_freshness[_FRESH_OBS] = self.freshness_validator.validate(

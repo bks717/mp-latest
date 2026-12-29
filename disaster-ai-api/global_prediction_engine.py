@@ -202,13 +202,10 @@ class GlobalPredictionEngine:
         def add(lat: float, lon: float) -> None:
             lat = round(float(lat), 4)
             lon = round(float(lon), 4)
-            key = (lat, lon)
-            if key in seen:
-                return
             cell = self.grid.get_cell(_cell_id_for(lat, lon))
-            if cell is None:
+            if cell is None or cell.cell_id in seen:
                 return
-            seen.add(key)
+            seen.add(cell.cell_id)
             cells.append(cell)
 
         # GDACS alert cells — always included (emerging risks)
@@ -222,20 +219,15 @@ class GlobalPredictionEngine:
         # Systematic stride sample for worldwide coverage
         n_lat = int((LAT_MAX - LAT_MIN) / GRID_RES_DEG)
         n_lon = int((LON_MAX - LON_MIN) / GRID_RES_DEG)
+        stride_cells = [f"grid_{li}_{lj}" for li in range(0, n_lat, GLOBAL_STRIDE)
+                        for lj in range(0, n_lon, GLOBAL_STRIDE) if f"grid_{li}_{lj}" not in seen]
+        slots = min(max(0, self.max_cells_per_run - len(cells)), len(stride_cells))
         sampled = 0
-        for li in range(0, n_lat, GLOBAL_STRIDE):
-            if len(cells) >= self.max_cells_per_run:
-                break
-            for lj in range(0, n_lon, GLOBAL_STRIDE):
-                if len(cells) >= self.max_cells_per_run:
-                    break
-                cell = self.grid.get_cell(f"grid_{li}_{lj}")
-                if cell is not None:
-                    key = (round(cell.lat, 4), round(cell.lon, 4))
-                    if key not in seen:
-                        seen.add(key)
-                        cells.append(cell)
-                        sampled += 1
+        for slot in range(slots):
+            cell = self.grid.get_cell(stride_cells[slot * len(stride_cells) // slots])
+            if cell is not None:
+                cells.append(cell)
+                sampled += 1
 
         logger.info("Candidate cells: %d anchors/alerts + %d stride-sampled", len(cells) - sampled, sampled)
         return cells[: self.max_cells_per_run]
@@ -354,7 +346,7 @@ class GlobalPredictionEngine:
                 if cell.cell_id == ev_cell_id or haversine_km(lat, lon, ev["lat"], ev["lon"]) <= 35.0:
                     name = ev.get("eventname") or f"GDACS Alert ({ev.get('country', 'Active Alert')})"
                     country = ev.get("country", "Active Alert Region")
-                    continent = "Global Grid Cell"
+                    continent = _continent_for_coords(lat, lon)
                     basin = f"{ev.get('country', 'Active Alert')} Catchment"
                     matched = True
                     break
@@ -417,7 +409,9 @@ class GlobalPredictionEngine:
             },
             "circle_color": color,
             "forecast_rain_24h_mm": round(forecast_rain_24h, 1),
+            "forecast_rain_48h_mm": obs.fcst_precip_48h_mm,
             "forecast_rain_72h_mm": round(forecast_rain_72h, 1),
+            "past_14d_api_mm": obs.obs_antecedent_precip_index_14d_mm,
             "river_discharge_m3s": round(river_q, 1),
             "discharge_ratio": round(discharge_ratio, 3),
             "soil_moisture": round(soil_m, 4),
@@ -487,7 +481,9 @@ class GlobalPredictionEngine:
                 "primary_driver": r["primary_driver"],
                 "flood_typology": r["flood_typology"],
                 "forecast_rain_24h_mm": r["forecast_rain_24h_mm"],
+                "forecast_rain_48h_mm": r["forecast_rain_48h_mm"],
                 "forecast_rain_72h_mm": r["forecast_rain_72h_mm"],
+                "past_14d_api_mm": r["past_14d_api_mm"],
                 "river_discharge_m3s": r["river_discharge_m3s"],
                 "discharge_ratio": r["discharge_ratio"],
                 "soil_moisture": r["soil_moisture"],
@@ -506,20 +502,11 @@ class GlobalPredictionEngine:
         }
 
     def _compute_global_trajectory(self, regions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        if not regions:
-            return []
-        cur_avg = sum(r["flood_risk_score"] for r in regions) / len(regions)
-        peak_avg = sum(r["peak_risk_score"] for r in regions) / len(regions)
-        return [
-            {"hour": 0, "label": "Now (T+0)", "global_avg_risk": round(cur_avg, 1),
-             "high_risk_zones": sum(1 for r in regions if r["flood_risk_score"] >= 50)},
-            {"hour": 24, "label": "T+24h", "global_avg_risk": round(peak_avg, 1),
-             "high_risk_zones": sum(1 for r in regions if r["peak_risk_score"] >= 50)},
-            {"hour": 48, "label": "T+48h", "global_avg_risk": round(cur_avg + (peak_avg - cur_avg) * 0.6, 1),
-             "high_risk_zones": sum(1 for r in regions if r["peak_risk_score"] >= 50)},
-            {"hour": 72, "label": "T+72h", "global_avg_risk": round(cur_avg + (peak_avg - cur_avg) * 0.35, 1),
-             "high_risk_zones": sum(1 for r in regions if r["flood_risk_score"] >= 45)},
-        ]
+        hours = (24, 48, 72)
+        cohort = [r for r in regions if all(r.get(f"forecast_rain_{hour}h_mm") is not None for hour in hours)]
+        return [{"hour": hour, "cells": len(cohort),
+                 "mean_rain_mm": round(sum(r[f"forecast_rain_{hour}h_mm"] for r in cohort) / len(cohort), 1)}
+                for hour in hours] if cohort else []
 
     # ─────────────────────────────────────────────────────────────────────────
     # Health check
@@ -596,28 +583,39 @@ class GlobalPredictionEngine:
         critical = high = moderate = low = emerging = 0
         active_cells = 0
 
-        for cell, obs in zip(candidate_cells, observations):
+        coverage_gaps = []
+        observations_by_id = {obs.cell_id: obs for obs in observations}
+        for cell in candidate_cells:
+            obs = observations_by_id.get(cell.cell_id)
+            gap = {"id": cell.cell_id, "lat": cell.lat, "lon": cell.lon}
+            if obs is None:
+                coverage_gaps.append({**gap, "reasons": ["Provider inputs unavailable"]})
+                continue
             required_inputs = (
                 obs.obs_precip_72h_mm, obs.fcst_precip_72h_mm, obs.obs_river_discharge_m3s,
                 obs.obs_discharge_ratio, obs.obs_soil_moisture_root, obs.obs_elevation_m,
             )
-            if not obs.data_available or obs.missing_factors or not all(
-                value is not None and math.isfinite(value) for value in required_inputs
-            ) or not all(
-                obs.freshness.get(source, {}).get("is_valid_for_operations") is True
-                for source in ("ecmwf_observation", "ecmwf_forecast", "glofas_discharge", "glofas_forecast")
-            ):
+            sources = {"ecmwf_observation": "Weather analysis", "ecmwf_forecast": "Rain forecast",
+                       "glofas_discharge": "Modeled discharge", "glofas_forecast": "Discharge forecast"}
+            reasons = list(obs.missing_factors)
+            reasons.extend(f"{label}: missing or outside freshness window" for source, label in sources.items()
+                           if obs.freshness.get(source, {}).get("is_valid_for_operations") is not True)
+            if not obs.data_available or not all(value is not None and math.isfinite(value) for value in required_inputs):
+                reasons.append("Required screening inputs incomplete")
+            if reasons:
+                coverage_gaps.append({**gap, "reasons": reasons})
                 continue
             try:
                 # Score (GRU probability + explainable risk score)
                 rs = self.risk_scorer.score_cell(obs)
+                region = self._build_region(cell, obs, rs, gdacs_events)
             except Exception as exc:
                 logger.warning("Scoring failed for cell %s: %s", cell.cell_id, exc)
+                coverage_gaps.append({**gap, "reasons": ["Screening computation failed"]})
                 continue
 
             active_cells += 1
 
-            region = self._build_region(cell, obs, rs, gdacs_events)
             evaluated.append(region)
 
             score = rs.risk_score_0_100
@@ -676,15 +674,16 @@ class GlobalPredictionEngine:
                 + ("(trained)" if self.model_loaded else "(untrained — physics-only fallback)"),
             },
             "top_emerging_regions": top_emerging,
-            "global_forecast_trajectory": global_timeline,
+            "rainfall_outlook": global_timeline,
+            "coverage_gaps": coverage_gaps,
             "geojson": {"type": "FeatureCollection", "features": geojson_features},
             "metadata": {
                 "onset_forecast_status": "unvalidated_model_target",
-                "coverage": "Global geographical grid 0.25 deg, 60S-60N (cell-by-cell; no fixed hotspots)",
+                "coverage": "Sampled 0.25° grid cells (60°S–60°N), prioritized by reported events and flood-prone sites",
                 "meteorological_forcing": "ECMWF IFS via Open-Meteo (observed 14d + forecast 72h)",
                 "hydrology": "Copernicus GloFAS 4.0 via Open-Meteo Flood API (discharge + climatology)",
                 "topography": "Copernicus GLO-30 DEM via Open-Meteo Elevation API",
-                "disaster_alerts": "UN/EC GDACS live satellite flood alerts",
+                "disaster_alerts": "UN/EC GDACS reported flood events",
                 "historical_flood_labels": "Dartmouth Flood Observatory (DFO) Global Active Archive "
                 "(verified historical flood events, 1985-2010)",
                 "deep_learning_model": "Global Mesh GRU susceptibility research model "
@@ -709,7 +708,8 @@ class GlobalPredictionEngine:
                 "timestamp": now_iso,
                 "summary": result["summary"],
                 "top_emerging_regions": result["top_emerging_regions"],
-                "global_forecast_trajectory": result["global_forecast_trajectory"],
+                "rainfall_outlook": result["rainfall_outlook"],
+                "coverage_gaps": result["coverage_gaps"],
                 "geojson": result["geojson"],
                 "metadata": result.get("metadata", {}),
             }
@@ -770,7 +770,7 @@ class GlobalPredictionEngine:
 
         logger.info(
             "✅ Global scan complete: %d cells evaluated (%d active data), %d emerging threats, "
-            "avg risk %.1f",
+            "avg risk %s",
             len(evaluated), active_cells, emerging, avg_global_risk,
         )
         return result
